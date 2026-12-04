@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>作品详情 · PixivArtworkSync</title>
+<link rel="icon" href="favicon.ico">
+<link rel="stylesheet" href="assets/style.css">
+<style>
+  .pixiv-shell { max-width: 1320px; margin: 0 auto; padding: 22px 22px 90px; }
+  .viewer-wrap { background: #0f0f0e; border-radius: var(--radius); overflow: hidden; }
+  .meta-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+  .tagline { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 13px; }
+  .tagline span { font-size: 12.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); padding: 2px 8px; border-radius: var(--radius-sm); }
+  .reader-meta { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-3); margin-bottom: 12px; }
+  .reader-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .reader-font { font-size: 15px; }
+  .novel-text { font-size: 15px; line-height: 2; }
+  details > summary { list-style: none; }
+  details > summary::-webkit-details-marker { display: none; }
+</style>
+</head>
+<body>
+<div class="pixiv-shell">
+  <div id="loading" class="empty">正在加载作品…</div>
+  <div id="content" style="display:none">
+    <div class="detail-grid">
+      <div>
+        <div id="viewer-area">
+          <div class="viewer-wrap">
+            <div class="viewer" id="viewer"></div>
+          </div>
+          <div class="page-dots" id="dots"></div>
+        </div>
+        <div id="novel-area" style="display:none">
+          <div class="reader-tools">
+            <button class="btn sm" id="font-minus">A−</button>
+            <button class="btn sm" id="font-plus">A＋</button>
+            <span class="small muted" id="char-count"></span>
+            <div class="spacer" style="flex:1"></div>
+            <button class="btn sm" id="novel-fullscreen">沉浸阅读</button>
+          </div>
+          <div class="novel-text" id="novel-text"></div>
+        </div>
+      </div>
+      <aside>
+        <div class="meta-card">
+          <h1 class="title-lg" id="title">—</h1>
+          <div class="author-line" id="author"></div>
+          <div class="tagline" id="tags"></div>
+          <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+          <div class="small muted" id="meta"></div>
+          <div class="small muted" style="margin-top:8px" id="changed"></div>
+          <details style="margin-top:14px">
+            <summary class="small muted" style="cursor:pointer">原始 JSON（未经修改）</summary>
+            <div class="jsonbox" id="jsonbox">加载中…</div>
+          </details>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { api, fmt, el, renderTopbar } from './assets/app.js';
+import { readZip, mimeOf } from './assets/zip.js';
+
+renderTopbar('artworks');
+
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const kind = params.get('kind') || 'illust';
+const workId = params.get('id') || '';
+
+const isR18G = tags => (tags || []).some(x => /r-?18g|guro|ryona|グロ|リョナ/i.test(x));
+
+let data = null;
+let page = 0;
+let revealed = false;
+let revealedR18G = false;
+let fontSize = Number(localStorage.getItem('pas.readerFont') || 15);
+
+async function load() {
+  try {
+    data = await api.get(`api/artworks/${encodeURIComponent(kind)}/${encodeURIComponent(workId)}`);
+  } catch (e) {
+    $('loading').textContent = e.status === 404 ? '找不到这个作品' : '加载失败';
+    return;
+  }
+
+  $('loading').style.display = 'none';
+  $('content').style.display = '';
+
+  document.title = `${data.title || workId} · PixivArtworkSync`;
+  $('title').textContent = data.title || `未命名 ${workId}`;
+  $('author').innerHTML = '';
+  $('author').append('by ');
+  $('author').append(el('b', {}, data.authorName || ('作者 ' + data.authorId)));
+  $('author').append(` · #${workId}`);
+
+  const tagsBox = $('tags');
+  tagsBox.textContent = '';
+  (data.tags || []).forEach(t => tagsBox.append(el('span', {}, '#' + t)));
+
+  const kindText = { illust: '插画', manga: '漫画', ugoira: '动图', novel: '小说' }[data.kind] || data.kind;
+  const pageText = data.kind === 'novel'
+    ? `约 ${fmt.num(data.novel?.characters || 0)} 字`
+    : data.kind === 'ugoira'
+      ? `${data.ugoira?.frames?.length || 0} 帧`
+      : `${data.pageCount || 1} 页`;
+  $('meta').textContent = `${kindText} · ${pageText} · 下载于 ${fmt.dateTime(data.downloadedAtMs)}`;
+  $('changed').textContent = data.changed ? '本次同步检测到内容更新（旧版本已归档）' : '';
+
+  if (data.kind === 'novel') {
+    renderNovel();
+    loadJson();
+    return;
+  }
+
+  if (data.kind === 'ugoira') {
+    renderUgoira();
+    loadJson();
+    return;
+  }
+
+  renderIllust();
+  loadJson();
+}
+
+/* ---------------------------------------------------------------- gating */
+
+function needsGate() {
+  const r18g = isR18G(data.tags) || data.xRestrict === 2;
+  const r18 = data.xRestrict === 1 || r18g;
+  if (!r18) return null;
+  if (revealed || (r18g && revealedR18G)) return null;
+  return { r18g };
+}
+
+function gateBlock(gate, onReveal) {
+  return el('div', {
+    class: 'mask' + (gate.r18g ? ' r18g' : ''),
+    style: 'position:absolute;inset:0',
+    onclick: () => {
+      if (gate.r18g && !revealedR18G) {
+        confirmR18G(() => { revealedR18G = true; revealed = true; onReveal(); });
+        return;
+      }
+      revealed = true;
+      onReveal();
+    },
+  },
+    el('span', {}, gate.r18g ? 'R-18G 内容' : '限制级内容'),
+    el('small', {}, gate.r18g ? '点击并确认后显示' : '点击显示'));
+}
+
+function confirmR18G(onConfirm) {
+  const dlg = el('dialog', { class: 'modal-r18g' },
+    el('div', { class: 'dlg-body' },
+      el('h3', {}, '确认显示 R-18G 内容？'),
+      el('p', { class: 'small muted', style: 'margin:8px 0 0' }, '该作品包含重度限制级内容，仅在你确认后显示。')),
+    el('div', { class: 'dlg-foot' },
+      el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
+      el('button', { class: 'btn danger', onclick: () => { dlg.close(); onConfirm(); } }, '我已知晓，显示')));
+  document.body.append(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.showModal();
+}
+
+/* ---------------------------------------------------------------- illust */
+
+function renderIllust() {
+  const viewer = $('viewer');
+  const dots = $('dots');
+  const pages = data.pages || [];
+
+  viewer.textContent = '';
+  dots.textContent = '';
+
+  if (!pages.length) {
+    viewer.append(el('div', { class: 'empty' }, '没有可显示的页面'));
+    return;
+  }
+
+  page = Math.min(page, pages.length - 1);
+  const current = pages[page];
+  const gate = needsGate();
+
+  if (gate) {
+    viewer.style.minHeight = '340px';
+    viewer.append(gateBlock(gate, renderIllust));
+    dots.style.display = 'none';
+    return;
+  }
+
+  viewer.style.minHeight = '';
+  const img = el('img', { src: current.url, alt: '', draggable: 'false' });
+  img.addEventListener('click', () => openLightbox(page));
+  viewer.append(img);
+
+  viewer.append(el('div', { class: 'zoom-hint' }, '点击图片可放大 · 滚轮缩放 · 拖动平移'));
+
+  if (pages.length > 1) {
+    viewer.append(el('button', { class: 'nav-btn prev', onclick: () => { page = (page - 1 + pages.length) % pages.length; renderIllust(); } }, '‹'));
+    viewer.append(el('button', { class: 'nav-btn next', onclick: () => { page = (page + 1) % pages.length; renderIllust(); } }, '›'));
+    viewer.append(el('div', { class: 'counter' }, `${page + 1} / ${pages.length}`));
+  }
+
+  dots.style.display = '';
+  pages.forEach((_, i) => {
+    dots.append(el('div', {
+      class: 'page-dot' + (i === page ? ' on' : ''),
+      onclick: () => { page = i; renderIllust(); },
+    }));
+  });
+}
+
+/* ---------------------------------------------------------------- lightbox */
+
+const lb = {
+  root: null,
+  img: null,
+  stage: null,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  dragging: false,
+  startX: 0,
+  startY: 0,
+  startTx: 0,
+  startTy: 0,
+  index: 0,
+};
+
+function openLightbox(index) {
+  if (lb.root) return;
+  lb.index = index;
+  lb.scale = 1;
+  lb.tx = 0;
+  lb.ty = 0;
+
+  const stage = el('div', { class: 'lb-stage' });
+  const img = el('img', { src: data.pages[index].url, alt: '', draggable: 'false' });
+  stage.append(img);
+
+  const title = el('span', { style: 'opacity:.8' }, data.title || workId);
+  const counter = el('span', { class: 'small', style: 'opacity:.7' }, `${index + 1} / ${data.pages.length}`);
+
+  const bar = el('div', { class: 'lb-bar' },
+    title, el('span', { class: 'spacer' }), counter,
+    el('button', { class: 'lb-btn', onclick: () => zoomBy(0.8) }, '缩小'),
+    el('button', { class: 'lb-btn', onclick: () => { resetView(); } }, '100%'),
+    el('button', { class: 'lb-btn', onclick: () => zoomBy(1.25) }, '放大'),
+    el('button', { class: 'lb-btn', onclick: closeLightbox }, '关闭 Esc'));
+
+  const root = el('div', { class: 'lightbox' }, bar, stage);
+  document.body.append(root);
+  document.body.style.overflow = 'hidden';
+
+  lb.root = root;
+  lb.img = img;
+  lb.stage = stage;
+
+  applyTransform();
+  bindLightboxEvents();
+}
+
+function closeLightbox() {
+  if (!lb.root) return;
+  lb.root.remove();
+  lb.root = null;
+  lb.img = null;
+  document.body.style.overflow = '';
+}
+
+function applyTransform() {
+  if (!lb.img) return;
+  lb.img.style.transform = `translate(${lb.tx}px, ${lb.ty}px) scale(${lb.scale})`;
+  lb.stage.style.cursor = lb.dragging ? 'grabbing' : 'grab';
+}
+
+function resetView() {
+  lb.scale = 1;
+  lb.tx = 0;
+  lb.ty = 0;
+  applyTransform();
+}
+
+/** 以视口中心为基准缩放（鼠标滚轮缩放时也以指针位置为中心）。 */
+function zoomBy(factor, cx, cy) {
+  if (!lb.img) return;
+  const next = Math.max(0.15, Math.min(12, lb.scale * factor));
+  const rect = lb.stage.getBoundingClientRect();
+  const originX = (cx ?? rect.width / 2) - rect.width / 2;
+  const originY = (cy ?? rect.height / 2) - rect.height / 2;
+
+  // 保持缩放锚点不动：tx' = origin - (origin - tx) * (next / scale)
+  const ratio = next / lb.scale;
+  lb.tx = originX - (originX - lb.tx) * ratio;
+  lb.ty = originY - (originY - lb.ty) * ratio;
+  lb.scale = next;
+  applyTransform();
+}
+
+function bindLightboxEvents() {
+  const root = lb.root;
+  const stage = lb.stage;
+
+  // 滚轮缩放（以指针为中心）
+  root.addEventListener('wheel', ev => {
+    ev.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    const cx = ev.clientX - rect.left;
+    const cy = ev.clientY - rect.top;
+    zoomBy(ev.deltaY < 0 ? 1.12 : 1 / 1.12, cx, cy);
+  }, { passive: false });
+
+  // 双击在 100% 与 250% 间切换
+  root.addEventListener('dblclick', ev => {
+    ev.preventDefault();
+    if (lb.scale > 1.01) resetView();
+    else zoomBy(2.5, ev.clientX - stage.getBoundingClientRect().left, ev.clientY - stage.getBoundingClientRect().top);
+  });
+
+  // 指针拖动平移。用 window 级监听，避免 pointer capture 在嵌套元素上的兼容问题。
+  const onDown = ev => {
+    if (ev.button !== 0) return;
+    // 顶部工具条不触发拖动
+    if (ev.target.closest && ev.target.closest('.lb-bar')) return;
+    ev.preventDefault();
+    lb.dragging = true;
+    lb.startX = ev.clientX;
+    lb.startY = ev.clientY;
+    lb.startTx = lb.tx;
+    lb.startTy = lb.ty;
+    lb.root.classList.add('dragging');
+    applyTransform();
+  };
+  const onMove = ev => {
+    if (!lb.dragging) return;
+    ev.preventDefault();
+    lb.tx = lb.startTx + (ev.clientX - lb.startX);
+    lb.ty = lb.startTy + (ev.clientY - lb.startY);
+    applyTransform();
+  };
+  const onUp = () => {
+    if (!lb.dragging) return;
+    lb.dragging = false;
+    lb.root.classList.remove('dragging');
+    applyTransform();
+  };
+
+  stage.addEventListener('pointerdown', onDown);
+  window.addEventListener('pointermove', onMove, { passive: false });
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+  window.addEventListener('blur', onUp);
+
+  // 键盘：Esc 关闭，左右翻页，+/- 缩放，0 复位
+  document.addEventListener('keydown', onLightboxKey);
+  root.addEventListener('remove', () => document.removeEventListener('keydown', onLightboxKey));
+}
+
+function onLightboxKey(ev) {
+  if (!lb.root) return;
+  switch (ev.key) {
+    case 'Escape': closeLightbox(); break;
+    case 'ArrowLeft':
+      if (data.pages.length > 1) {
+        lb.index = (lb.index - 1 + data.pages.length) % data.pages.length;
+        lb.img.src = data.pages[lb.index].url;
+        resetView();
+      }
+      break;
+    case 'ArrowRight':
+      if (data.pages.length > 1) {
+        lb.index = (lb.index + 1) % data.pages.length;
+        lb.img.src = data.pages[lb.index].url;
+        resetView();
+      }
+      break;
+    case '+': case '=': zoomBy(1.2); break;
+    case '-': zoomBy(1 / 1.2); break;
+    case '0': resetView(); break;
+    default: return;
+  }
+  ev.preventDefault();
+}
+
+/* ---------------------------------------------------------------- ugoira */
+
+/**
+ * 动图播放器。
+ *
+ * 后端只保存原始 zip 与 metadata，前端负责：
+ *   1. 下载 zip；
+ *   2. 用 assets/zip.js 解压出各帧；
+ *   3. 按 metadata.frames 的顺序与 delay 逐帧绘制。
+ *
+ * 帧用 <img> 预加载成 blob URL，播放时只切换 src，避免重复解码。
+ */
+const ugoiraState = {
+  running: false,
+  timer: null,
+  frameIndex: 0,
+  images: [],
+  frames: [],
+  canvas: null,
+};
+
+function stopUgoira() {
+  ugoiraState.running = false;
+  if (ugoiraState.timer) {
+    clearTimeout(ugoiraState.timer);
+    ugoiraState.timer = null;
+  }
+}
+
+async function renderUgoira() {
+  const viewer = $('viewer');
+  viewer.textContent = '';
+
+  const gate = needsGate();
+  if (gate) {
+    viewer.style.minHeight = '340px';
+    viewer.append(gateBlock(gate, renderUgoira));
+    return;
+  }
+
+  viewer.style.minHeight = '';
+
+  const info = data.ugoira;
+  if (!info || !info.frames?.length) {
+    viewer.append(el('div', { class: 'empty' }, '缺少动图帧信息（ugoira metadata 不可用）'));
+    return;
+  }
+
+  viewer.append(el('div', { class: 'empty', style: 'padding:40px' }, '正在解压动图…'));
+
+  let files;
+  try {
+    const res = await fetch(info.zipUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    files = await readZip(await res.arrayBuffer());
+  } catch (err) {
+    viewer.textContent = '';
+    viewer.append(el('div', { class: 'empty' }, `动图加载失败：${err.message}`));
+    return;
+  }
+
+  // 预加载每一帧为 blob URL
+  const images = [];
+  for (const frame of info.frames) {
+    const bytes = files.get(frame.file);
+    if (!bytes) continue;
+    const blob = new Blob([bytes], { type: mimeOf(frame.file) });
+    images.push({ url: URL.createObjectURL(blob), delay: Math.max(20, frame.delay) });
+  }
+
+  if (!images.length) {
+    viewer.textContent = '';
+    viewer.append(el('div', { class: 'empty' }, 'zip 中未找到可用的帧'));
+    return;
+  }
+
+  viewer.textContent = '';
+  const canvas = el('canvas', { class: 'ugoira-canvas' });
+  viewer.append(canvas);
+  viewer.append(el('div', { class: 'zoom-hint' }, 'Pixiv 动图 · 原始 zip 帧序列'));
+
+  ugoiraState.images = images;
+  ugoiraState.frames = info.frames;
+  ugoiraState.canvas = canvas;
+
+  const first = new Image();
+  first.onload = () => {
+    canvas.width = first.naturalWidth || info.width || 720;
+    canvas.height = first.naturalHeight || info.height || 720;
+    drawFrame(0);
+    startPlayback();
+  };
+  first.src = images[0].url;
+}
+
+function drawFrame(index) {
+  const imgState = ugoiraState.images[index];
+  if (!imgState) return;
+
+  const canvas = ugoiraState.canvas;
+  if (!canvas) return;
+
+  const img = new Image();
+  img.onload = () => {
+    if (!canvas.isConnected) return;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  };
+  img.src = imgState.url;
+}
+
+function startPlayback() {
+  stopUgoira();
+  ugoiraState.running = true;
+  ugoiraState.frameIndex = 0;
+
+  const tick = () => {
+    if (!ugoiraState.running) return;
+    if (!ugoiraState.canvas?.isConnected) { stopUgoira(); return; }
+
+    drawFrame(ugoiraState.frameIndex);
+    const delay = ugoiraState.images[ugoiraState.frameIndex]?.delay || 100;
+    ugoiraState.frameIndex = (ugoiraState.frameIndex + 1) % ugoiraState.images.length;
+    ugoiraState.timer = setTimeout(tick, delay);
+  };
+
+  tick();
+}
+
+/* ---------------------------------------------------------------- novel */
+
+function renderNovel() {
+  const viewer = $('viewer');
+  const coverWrap = $('viewer-area');
+  viewer.textContent = '';
+
+  const cover = data.novelCoverUrl;
+  const gate = needsGate();
+
+  if (gate) {
+    viewer.style.minHeight = '320px';
+    viewer.append(gateBlock(gate, renderNovel));
+    $('novel-area').style.display = 'none';
+    return;
+  }
+
+  viewer.style.minHeight = '';
+  if (cover) {
+    const img = el('img', { src: cover, alt: '', draggable: 'false', style: 'max-height:440px;cursor:zoom-in' });
+    img.addEventListener('click', () => openNovelCover(cover));
+    viewer.append(img);
+  } else {
+    coverWrap.style.display = 'none';
+  }
+
+  $('novel-area').style.display = '';
+  const info = data.novel;
+  $('novel-text').textContent = info?.text || '（正文缺失）';
+  $('novel-text').style.fontSize = fontSize + 'px';
+  $('char-count').textContent = info ? `约 ${fmt.num(info.characters)} 字` : '';
+
+  if (info?.description) {
+    $('meta').textContent += '';
+  }
+}
+
+function openNovelCover(url) {
+  const root = el('div', { class: 'lightbox' },
+    el('div', { class: 'lb-bar' },
+      el('span', { style: 'opacity:.8' }, data.title || workId),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'lb-btn', onclick: () => root.remove() }, '关闭')),
+    el('div', { class: 'lb-stage' }, el('img', { src: url, alt: '' })));
+  root.addEventListener('click', ev => { if (ev.target === root || ev.target.classList.contains('lb-stage')) root.remove(); });
+  document.body.append(root);
+  document.body.style.overflow = 'hidden';
+  root.addEventListener('remove', () => { document.body.style.overflow = ''; });
+  const cleanup = () => { document.body.style.overflow = ''; };
+  root.querySelector('.lb-btn').addEventListener('click', cleanup);
+}
+
+$('font-minus').addEventListener('click', () => setFont(fontSize - 1));
+$('font-plus').addEventListener('click', () => setFont(fontSize + 1));
+
+function setFont(size) {
+  fontSize = Math.max(12, Math.min(26, size));
+  localStorage.setItem('pas.readerFont', String(fontSize));
+  $('novel-text').style.fontSize = fontSize + 'px';
+}
+
+$('novel-fullscreen').addEventListener('click', () => {
+  const node = $('novel-text');
+  if (document.fullscreenElement) document.exitFullscreen();
+  else node.requestFullscreen?.();
+});
+
+/* ---------------------------------------------------------------- json */
+
+async function loadJson() {
+  if (!data.jsonUrl) { $('jsonbox').textContent = '（无 JSON）'; return; }
+  try {
+    const res = await fetch(data.jsonUrl);
+    const node = await res.json();
+    $('jsonbox').textContent = JSON.stringify(node, null, 2).slice(0, 30000);
+  } catch {
+    $('jsonbox').textContent = '（无法读取）';
+  }
+}
+
+load();
+</script>
+</body>
+</html>

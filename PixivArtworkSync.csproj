@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>PixivArtworkSync</AssemblyName>
+    <RootNamespace>PixivArtworkSync</RootNamespace>
+    <ApplicationIcon>favicon.ico</ApplicationIcon>
+    <InvariantGlobalization>false</InvariantGlobalization>
+
+    <!-- 不需要预压缩的静态资源副本，保持发布目录干净 -->
+    <CompressionEnabled>false</CompressionEnabled>
+    <!-- 不使用 MSBuild 静态资源清单：前端由 UseStaticFiles 直接从 wwwroot 提供 -->
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+    <IsTransformWebConfigDisabled>true</IsTransformWebConfigDisabled>
+
+    <!-- 发布：win-x64 单文件，依赖系统共享运行时（framework-dependent） -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- 压缩单文件只在 self-contained 下受支持；framework-dependent 不压缩。 -->
+    <DebugType>embedded</DebugType>
+    <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- tools/ 是独立的迁移与测试工具，不能编入主程序 -->
+    <Compile Remove="tools/**" />
+    <None Remove="tools/**" />
+
+    <!-- 静态站点必须随程序目录一起发布，程序运行时会把它当作 WebRootPath。 -->
+    <Content Update="wwwroot/**" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Update="favicon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Update="Settings.sample.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 迁移工具作为便于取用的发布附属文件（不参与编译） -->
+    <None Include="tools\migrate_authors.py" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="README.md" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
+

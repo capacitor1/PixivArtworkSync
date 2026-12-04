@@ -1,0 +1,377 @@
+using PixivArtworkSync.Config;
+using PixivArtworkSync.Model;
+
+namespace PixivArtworkSync.Core;
+
+public sealed record DueTask(uint UserId, string Lane, long DueAtMs, bool Manual);
+
+/// <summary>
+/// 全自动同步循环。取代 FPBD “固定间隔整体扫描”的做法：
+/// 每个作者的每条通道按 SyncDatabase 中的 nextDueAtMs 独立到期，
+/// 循环只挑选“现在已到期”的任务执行。
+/// </summary>
+public sealed class Orchestrator
+{
+    private readonly SettingsService _settings;
+    private readonly AppData _data;
+    private readonly SyncEngine _engine;
+    private readonly Scheduler _scheduler;
+    private readonly StatsService _stats;
+    private readonly LogService _log;
+
+    private readonly object _signalGate = new();
+    private TaskCompletionSource _wake = CreateSignal();
+
+    private volatile bool _running;
+    private volatile bool _stopping;
+    private CancellationTokenSource? _currentCts;
+    private DateTime _lastHeartbeat = DateTime.MinValue;
+    private long _lastTrafficPersistMs;
+
+    public bool IsRunning => _running;
+    public DateTime? LastCycleAt { get; private set; }
+    public DateTime? NextWakeAt { get; private set; }
+
+    public Orchestrator(SettingsService settings, AppData data, SyncEngine engine, Scheduler scheduler,
+        StatsService stats, LogService log)
+    {
+        _settings = settings;
+        _data = data;
+        _engine = engine;
+        _scheduler = scheduler;
+        _stats = stats;
+        _log = log;
+    }
+
+    private static TaskCompletionSource CreateSignal()
+        => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void RequestRun()
+    {
+        TaskCompletionSource signal;
+        lock (_signalGate)
+        {
+            signal = _wake;
+            _wake = CreateSignal();
+        }
+        signal.TrySetResult();
+    }
+
+    public void Stop()
+    {
+        _stopping = true;
+        try { _currentCts?.Cancel(); } catch { }
+        RequestRun();
+    }
+
+    public async Task RunLoopAsync(CancellationToken ct)
+    {
+        _log.Info("ORCH", "Auto sync loop started.");
+
+        var recovered = RecoverInterrupted();
+        if (recovered > 0) _log.Info("ORCH", $"Recovered {recovered} interrupted task(s).");
+        _engine.LoadDownloadedIndexes();
+
+        // 独立采样循环：保证曲线在空闲时也持续采样（2 秒一次）。
+        var sampler = SamplerLoopAsync(ct);
+
+        try
+        {
+            while (!ct.IsCancellationRequested && !_stopping)
+            {
+                try
+                {
+                    var tasks = BuildDueTasks();
+                    if (tasks.Count > 0)
+                    {
+                        await ExecuteTasksAsync(tasks, ct);
+                    }
+                    else
+                    {
+                        await WaitForNextDueAsync(ct);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                catch (Exception ex)
+                {
+                    _log.Error("ORCH", $"Loop error: {ex}");
+                    await SafeDelay(TimeSpan.FromSeconds(15), ct);
+                }
+            }
+        }
+        finally
+        {
+            try { await sampler; } catch { }
+            _data.EndRun(clean: true);
+            _engine.PersistIndexes();
+            _data.PersistAll();
+            _log.Info("ORCH", "Auto sync loop stopped.");
+        }
+    }
+
+    private async Task SamplerLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                Maintain();
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("ORCH", $"Sampler failed: {ex.Message}");
+            }
+            await SafeDelay(TimeSpan.FromSeconds(2), ct);
+        }
+    }
+
+    private int RecoverInterrupted()
+    {
+        var state = _data.SnapshotState();
+        var count = 0;
+        foreach (var task in state.Interrupted)
+        {
+            _data.EnqueueManual(task.UserId, task.Lane);
+            count++;
+        }
+        if (count > 0) _data.ClearInterrupted();
+        return count;
+    }
+
+    private List<DueTask> BuildDueTasks()
+    {
+        var now = Scheduler.Now;
+        var authors = _data.SnapshotAuthors();
+        var due = new List<DueTask>();
+        var seen = new HashSet<(uint, string)>();
+
+        // 手动/恢复任务优先
+        foreach (var manual in _data.PeekManualQueue())
+        {
+            if (seen.Add((manual.UserId, manual.Lane)))
+                due.Add(new DueTask(manual.UserId, manual.Lane, 0, true));
+        }
+
+        lock (_data.DatabaseLock)
+        {
+            foreach (var author in authors)
+            {
+                if (!author.Enabled) continue;
+
+                var state = _data.GetOrCreateSyncState(author.UserId);
+                _scheduler.EnsureInitialized(state, author.Priority);
+
+                if (state.Illust.NextDueAtMs <= now && seen.Add((author.UserId, Constants.LaneIllust)))
+                    due.Add(new DueTask(author.UserId, Constants.LaneIllust, state.Illust.NextDueAtMs, false));
+
+                var novelsAllowed = _settings.Current.Novel.Enabled && author.NovelsEnabled != false;
+                if (novelsAllowed && state.Novel.NextDueAtMs <= now && seen.Add((author.UserId, Constants.LaneNovel)))
+                    due.Add(new DueTask(author.UserId, Constants.LaneNovel, state.Novel.NextDueAtMs, false));
+            }
+        }
+
+        var priorities = authors.ToDictionary(a => a.UserId, a => a.Priority);
+        return [.. due
+            .OrderByDescending(t => t.Manual)
+            .ThenByDescending(t => priorities.GetValueOrDefault(t.UserId))
+            .ThenBy(t => t.DueAtMs)];
+    }
+
+    private async Task ExecuteTasksAsync(List<DueTask> tasks, CancellationToken outer)
+    {
+        lock (_signalGate)
+        {
+            if (_running) return;
+        }
+
+        _running = true;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(outer);
+        _currentCts = cts;
+        var ct = cts.Token;
+
+        var runId = Guid.NewGuid().ToString("N");
+        _data.BeginRun(runId);
+        _stats.BeginRun(tasks.Select(t => t.UserId).Distinct().Count());
+        _log.Info("ORCH", $"Run {runId}: {tasks.Count} task(s).");
+
+        // 先把已取出的手动任务从队列中移除
+        var handledManual = tasks.Where(t => t.Manual).Select(t => (t.UserId, t.Lane)).ToHashSet();
+        _data.RemoveManualTasks(handledManual);
+
+        var pending = new List<(uint, string)>();
+        var attempted = new HashSet<(uint, string)>();
+
+        try
+        {
+            foreach (var task in tasks)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    pending.Add((task.UserId, task.Lane));
+                    continue;
+                }
+
+                var author = _data.GetAuthor(task.UserId);
+                if (author is null) continue;
+
+                attempted.Add((task.UserId, task.Lane));
+
+                _data.UpdateRun(r =>
+                {
+                    r.Phase = "syncing";
+                    r.UserId = task.UserId;
+                    r.Lane = task.Lane;
+                });
+                _stats.SetCurrent(author.Name ?? author.UserId.ToString(), task.Lane);
+
+                try
+                {
+                    if (task.Lane == Constants.LaneIllust)
+                        await _engine.SyncIllustsAsync(author, ct);
+                    else
+                        await _engine.SyncNovelsAsync(author, ct);
+
+                    _data.UpdateRun(r =>
+                    {
+                        if (!r.CompletedUsers.Contains(task.UserId)) r.CompletedUsers.Add(task.UserId);
+                    });
+                    _stats.MarkTaskDone(task.UserId);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    pending.Add((task.UserId, task.Lane));
+                }
+                catch (Exception ex)
+                {
+                    _log.Error("ORCH", $"Author {task.UserId} {task.Lane} failed: {ex.Message}");
+
+                    // 安全阀：任何未预期异常也必须推进排期，避免该通道永远处于“已到期”。
+                    try
+                    {
+                        var state = _data.GetOrCreateSyncState(task.UserId);
+                        lock (_data.DatabaseLock)
+                        {
+                            _scheduler.RecordFailedRun(state, task.Lane, author.Priority);
+                        }
+                        _data.PersistDatabase();
+                    }
+                    catch (Exception inner)
+                    {
+                        _log.Error("ORCH", $"Failed to advance schedule for {task.UserId}: {inner.Message}");
+                    }
+                }
+                finally
+                {
+                    _data.PersistAll();
+                }
+            }
+
+            _data.EndRun(clean: !ct.IsCancellationRequested);
+            LastCycleAt = DateTime.Now;
+        }
+        finally
+        {
+            // 中断/未完成的任务写入 SyncState，重启后优先补跑
+            if (pending.Count > 0) _data.MarkInterrupted(pending);
+
+            _data.PersistAll();
+            _engine.PersistIndexes();
+            _stats.EndRun();
+
+            _running = false;
+            _currentCts = null;
+            cts.Dispose();
+        }
+    }
+
+    private async Task WaitForNextDueAsync(CancellationToken ct)
+    {
+        var wait = ComputeNextWait();
+        NextWakeAt = DateTime.Now + wait;
+
+        Task signalTask;
+        lock (_signalGate) signalTask = _wake.Task;
+
+        var delay = Task.Delay(wait, ct);
+        var completed = await Task.WhenAny(signalTask, delay);
+        if (completed == delay) return;
+
+        await signalTask;
+    }
+
+    private TimeSpan ComputeNextWait()
+    {
+        var now = Scheduler.Now;
+
+        if (_data.PeekManualQueue().Count > 0) return TimeSpan.FromSeconds(1);
+
+        var min = _data.ReadDatabase(db =>
+        {
+            var local = long.MaxValue;
+            foreach (var state in db.Authors.Values)
+            {
+                if (state.Illust.NextDueAtMs > 0) local = Math.Min(local, state.Illust.NextDueAtMs);
+                if (_settings.Current.Novel.Enabled && state.Novel.NextDueAtMs > 0)
+                    local = Math.Min(local, state.Novel.NextDueAtMs);
+            }
+            return local;
+        });
+        if (min == long.MaxValue) return TimeSpan.FromSeconds(30);
+
+        var ms = min - now;
+        if (ms <= 0) return TimeSpan.FromSeconds(1);
+        // 每 60 秒复核一次，兼容运行期设置变更
+        return TimeSpan.FromMilliseconds(Math.Clamp(ms, 1000, 60_000));
+    }
+
+    private void Maintain()
+    {
+        try
+        {
+            var nowMs = Scheduler.Now;
+            if (DateTime.UtcNow - _lastHeartbeat > TimeSpan.FromSeconds(30))
+            {
+                _data.Heartbeat();
+                _lastHeartbeat = DateTime.UtcNow;
+            }
+
+            _data.ReadDatabase(db =>
+            {
+                _stats.SampleTick(db.Traffic);
+                TrimTraffic(db);
+                return 0;
+            });
+
+            // 流量桶每 30 秒落盘一次，避免同步进行中崩溃丢失曲线。
+            if (nowMs - _lastTrafficPersistMs > 30_000)
+            {
+                _lastTrafficPersistMs = nowMs;
+                _data.PersistDatabase();
+            }
+
+            // updates/{day}.json 去抖落盘：同步进行中也定期写，避免崩溃丢失。
+            _data.FlushDaily();
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("ORCH", $"Maintain failed: {ex.Message}");
+        }
+    }
+
+    private void TrimTraffic(SyncDatabase db)
+    {
+        var minutesKeep = Math.Clamp(_settings.Current.TrafficHistoryHours * 60, 120, 24 * 60);
+        if (db.Traffic.Minutes.Count > minutesKeep)
+            db.Traffic.Minutes.RemoveRange(0, db.Traffic.Minutes.Count - minutesKeep);
+
+        var hoursKeep = Math.Clamp(_settings.Current.TrafficHistoryHours, 24, 24 * 30);
+        if (db.Traffic.Hours.Count > hoursKeep)
+            db.Traffic.Hours.RemoveRange(0, db.Traffic.Hours.Count - hoursKeep);
+    }
+
+    private static async Task SafeDelay(TimeSpan delay, CancellationToken ct)
+    {
+        try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { }
+    }
+}
+

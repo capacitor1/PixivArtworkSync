@@ -1,0 +1,159 @@
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace PixivArtworkSync.Core;
+
+/// <summary>
+/// 线程安全的 JSON 文件读写，写入采用临时文件 + 原子替换，避免进程异常退出时产生半个文件。
+/// </summary>
+public static class JsonFile
+{
+    /// <summary>PAS 自身文件（Settings/SyncDatabase/SyncState 等）使用的宽松选项。</summary>
+    public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    /// <summary>设置文件用：保留 null 字段，方便用户手动填写。</summary>
+    public static readonly JsonSerializerOptions SettingsOptions = new(Options)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+    };
+
+    /// <summary>
+    /// 与 FPBD 完全一致的序列化选项：new JsonSerializerOptions { WriteIndented = true }。
+    /// 必须逐字节一致，否则 profile.json / list.json / 作品 JSON 的全文件 SHA256 会变化，
+    /// 导致每次同步都把未改动的文件当成“已更新”而重复归档。
+    /// </summary>
+    public static readonly JsonSerializerOptions PixivOptions = new() { WriteIndented = true };
+
+    /// <summary>按 FPBD 的方式序列化：GetBytes(UTF8) → 字节，无 BOM，供全文件哈希比较。</summary>
+    public static byte[] SerializePixivBytes<T>(T value)
+        => Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value, PixivOptions));
+
+    /// <summary>原子写入字节（无 BOM），用于需要哈希一致性的 Pixiv 内容文件。</summary>
+    public static void WriteBytes(string path, byte[] bytes)
+    {
+        var gate = GateFor(path);
+        gate.Wait();
+        try
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            var temp = path + ".tmp";
+            File.WriteAllBytes(temp, bytes);
+            File.Move(temp, path, true);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
+
+    private static SemaphoreSlim GateFor(string path)
+        => Gates.GetOrAdd(Path.GetFullPath(path), static _ => new SemaphoreSlim(1, 1));
+
+    public static T? Read<T>(string path)
+    {
+        var gate = GateFor(path);
+        gate.Wait();
+        try
+        {
+            if (!File.Exists(path)) return default;
+            var text = File.ReadAllText(path, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(text)) return default;
+            return JsonSerializer.Deserialize<T>(text, Options);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public static bool TryRead<T>(string path, out T? value, out Exception? error)
+    {
+        var gate = GateFor(path);
+        gate.Wait();
+        try
+        {
+            value = default;
+            error = null;
+            if (!File.Exists(path)) return false;
+            var text = File.ReadAllText(path, Encoding.UTF8);
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            value = JsonSerializer.Deserialize<T>(text, Options);
+            return value is not null;
+        }
+        catch (Exception ex)
+        {
+            value = default;
+            error = ex;
+            return false;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public static void Write<T>(string path, T value, JsonSerializerOptions? options = null)
+    {
+        var gate = GateFor(path);
+        gate.Wait();
+        try
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+
+            var json = JsonSerializer.Serialize(value, options ?? Options);
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, json, new UTF8Encoding(false));
+
+            // 某些杀毒软件/索引器会短暂占用目标文件，做几次短重试。
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temp, path, true);
+                    break;
+                }
+                catch (IOException) when (attempt < 4)
+                {
+                    Thread.Sleep(30);
+                }
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public static void WriteRaw(string path, string content)
+    {
+        var gate = GateFor(path);
+        gate.Wait();
+        try
+        {
+            var directory = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, content, new UTF8Encoding(false));
+            File.Move(temp, path, true);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+}

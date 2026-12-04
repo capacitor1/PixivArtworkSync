@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PixivArtworkSync · 作品</title>
+<link rel="icon" href="favicon.ico">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap wide">
+  <div class="card" style="margin-bottom:14px;padding:12px 16px">
+    <div class="card-head" style="margin-bottom:10px">
+      <span class="card-title">更新记录</span>
+      <span class="card-sub" id="day-meta"></span>
+    </div>
+    <div class="daybar" id="days"></div>
+  </div>
+
+  <div class="toolbar">
+    <div class="seg" id="view-switch">
+      <button data-view="details" class="on">详情</button>
+      <button data-view="waterfall">瀑布流</button>
+    </div>
+    <span class="small muted" id="view-hint">逐条展示标题与标签</span>
+    <div class="spacer" style="flex:1"></div>
+    <button class="btn sm" id="show-r18" title="一键显示限制级（R-18）作品，R-18G 仍需单独确认">显示所有</button>
+    <span class="small muted" id="count-hint"></span>
+  </div>
+
+  <div class="card flush" style="padding:0 18px" id="details-wrap">
+    <div class="timeline" id="timeline"></div>
+  </div>
+
+  <div id="waterfall-wrap" style="display:none">
+    <div class="waterfall" id="waterfall"></div>
+  </div>
+</div>
+
+<script type="module">
+import { api, fmt, el, renderTopbar } from './assets/app.js';
+import { getSharedSocket, Cmd } from './assets/live.js';
+
+renderTopbar('artworks');
+
+const $ = id => document.getElementById(id);
+const VIEW_KEY = 'pas.artworkView';
+
+let currentDate = null;
+let days = [];
+let items = [];
+let view = localStorage.getItem(VIEW_KEY) || 'details';
+
+// “显示所有”不持久化：每次进页面都要重新点击。
+let showAllR18 = false;
+
+const isR18G = t => (t || []).some(x => /r-?18g|guro|ryona|グロ|リョナ/i.test(x));
+const isNovel = item => item.kind === 'novel';
+
+/** 该条目是否需要遮罩。R-18G 永远需要；R-18 在“显示所有”后可解除。 */
+function gateFor(item) {
+  const r18g = isR18G(item.tags) || item.xRestrict === 2;
+  if (r18g) return { r18g: true };
+  if (item.xRestrict === 1) return showAllR18 ? null : { r18g: false };
+  return null;
+}
+
+async function loadDays() {
+  // 天列表由服务端通过 WebSocket 推送（Cmd.ArtworkDaysResponse）。
+  const sock = getSharedSocket();
+  sock.on(Cmd.ArtworkDaysResponse, renderDays);
+  sock.requestDays();
+
+  // 若连接尚未就绪，请求会在 onopen 后自动补发。
+  if (days.length === 0) {
+    $('days').append(el('div', { class: 'empty', style: 'padding:16px' }, '加载中…'));
+  }
+}
+
+function renderDays(list) {
+  days = list || [];
+  const bar = $('days');
+  bar.textContent = '';
+  if (!days.length) {
+    bar.append(el('div', { class: 'empty', style: 'padding:16px' }, '还没有任何更新记录'));
+    return;
+  }
+  if (!currentDate) currentDate = days[0].date;
+
+  for (const d of days) {
+    bar.append(el('button', {
+      class: 'day-chip' + (d.date === currentDate ? ' on' : ''),
+      onclick: () => selectDay(d.date),
+    },
+      el('b', {}, `${fmt.weekday(d.date)} · ${d.count} 件`),
+      fmt.dayLabel(d.date)));
+  }
+
+  // 天列表到达后才具备日期，此时拉取当天作品。
+  if (!items.length) loadArtworks();
+}
+
+async function selectDay(date) {
+  currentDate = date;
+  [...$('days').children].forEach(c => c.classList.remove('on'));
+  const idx = days.findIndex(d => d.date === date);
+  if (idx >= 0 && $('days').children[idx]) $('days').children[idx].classList.add('on');
+  await loadArtworks();
+}
+
+async function loadArtworks() {
+  $('timeline').textContent = '';
+  $('waterfall').textContent = '';
+  $('timeline').append(el('div', { class: 'empty' }, '加载中…'));
+
+  // 首次进入时天列表可能还没到，等它到达后再拉作品。
+  if (!currentDate) {
+    if (!days.length) return;
+    currentDate = days[0].date;
+  }
+
+  let data;
+  try {
+    data = await api.get('api/artworks?date=' + encodeURIComponent(currentDate));
+  } catch {
+    $('timeline').textContent = '';
+    $('timeline').append(el('div', { class: 'empty' }, '加载失败'));
+    return;
+  }
+
+  items = data.items || [];
+  $('day-meta').textContent = `${currentDate} · ${items.length} 件`;
+  $('count-hint').textContent = `${items.length} 件`;
+
+  render();
+}
+
+function render() {
+  $('details-wrap').style.display = view === 'details' ? '' : 'none';
+  $('waterfall-wrap').style.display = view === 'waterfall' ? '' : 'none';
+  [...$('view-switch').children].forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  $('view-hint').textContent = view === 'details' ? '逐条展示标题与标签' : '紧凑图片，悬停查看信息';
+
+  if (!items.length) {
+    if (view === 'details') {
+      $('timeline').textContent = '';
+      $('timeline').append(el('div', { class: 'empty' }, '这一天没有更新'));
+    }
+    return;
+  }
+
+  if (view === 'details') renderDetails();
+  else renderWaterfall();
+}
+
+$('view-switch').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-view]');
+  if (!btn) return;
+  view = btn.dataset.view;
+  localStorage.setItem(VIEW_KEY, view);
+  render();
+});
+
+/* ---------------------------------------------------------------- details view */
+
+function renderDetails() {
+  const box = $('timeline');
+  box.textContent = '';
+  for (const item of items) box.append(renderRow(item));
+}
+
+function renderRow(item) {
+  const gate = gateFor(item);
+  const r18g = gate?.r18g ?? false;
+
+  let mask = null;
+  if (gate) {
+    mask = el('div', {
+      class: 'mask' + (r18g ? ' r18g' : ''),
+      onclick: (ev) => { ev.stopPropagation(); reveal(item, ev.currentTarget, r18g); },
+    },
+      el('span', {}, r18g ? 'R-18G 内容' : '限制级内容'),
+      el('small', {}, r18g ? '点击并确认后显示' : '点击显示'));
+  }
+
+  const kindLabel = { illust: '图片', manga: '漫画', ugoira: '动图', novel: '小说' }[item.kind] || item.kind;
+
+  const thumb = el('div', { class: 'thumb', onclick: () => openDetail(item) },
+    item.previewUrl
+      ? el('img', { src: item.previewUrl, loading: 'lazy', alt: '' })
+      : el('div', { style: 'display:grid;place-items:center;height:100%;color:var(--ink-3);font-size:12px' }, '无预览'),
+    mask);
+
+  return el('div', { class: 'tl-item' },
+    el('div', { class: 'tl-time' }, fmt.time(item.downloadedAtMs)),
+    el('div', { class: 'tl-body' },
+      thumb,
+      el('div', { class: 'tl-meta' },
+        el('div', { class: 'tl-title', title: item.title || '' },
+          item.title || `未命名 ${item.workId}`,
+          el('span', { class: 'badge kind' }, kindLabel),
+          item.changed ? el('span', { class: 'badge chg' }, '内容更新') : el('span', { class: 'badge new' }, '新增')),
+        el('div', { class: 'tl-author' }, item.authorName || ('作者 ' + item.authorId), ' · #', item.workId),
+        item.tags?.length
+          ? el('div', { class: 'tl-tags' }, item.tags.slice(0, 6).map(t => el('span', { class: 'tag' }, t)))
+          : null,
+        el('div', { class: 'tl-foot' },
+          el('span', {}, isNovel(item) ? '小说' : `${item.pageCount || 1} 页`),
+          el('span', {}, fmt.bytes(item.bytes)),
+          el('span', {}, fmt.relative(item.downloadedAtMs))))));
+}
+
+/* ---------------------------------------------------------------- waterfall view */
+
+function renderWaterfall() {
+  const box = $('waterfall');
+  box.textContent = '';
+
+  for (const item of items) box.append(renderCard(item));
+}
+
+function renderCard(item) {
+  const gate = gateFor(item);
+  const r18g = gate?.r18g ?? false;
+
+  // 用记录的原始宽高做占位比，避免图片加载时瀑布流跳动。
+  const w = item.width > 0 ? item.width : 3;
+  const h = item.height > 0 ? item.height : 4;
+  const ratio = Math.max(0.35, Math.min(2.4, h / w));
+
+  const card = el('a', {
+    class: 'wf-card',
+    href: `artwork?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.workId)}`,
+    style: `aspect-ratio:${w} / ${h};`,
+    title: item.title || item.workId,
+  });
+
+  if (item.previewUrl) {
+    card.append(el('img', {
+      src: item.previewUrl,
+      loading: 'lazy',
+      alt: '',
+      style: `aspect-ratio:${w} / ${h};object-fit:cover;`,
+    }));
+  } else {
+    card.style.minHeight = `${Math.round(ratio * 200)}px`;
+    card.append(el('div', { style: 'display:grid;place-items:center;height:100%;color:var(--ink-3);font-size:12px;min-height:160px' }, '无预览'));
+  }
+
+  const kindLabel = { illust: '图片', manga: '漫画', ugoira: '动图', novel: '小说' }[item.kind] || item.kind;
+  card.append(el('span', { class: 'wf-kind' }, kindLabel));
+  card.append(el('span', { class: 'wf-pid' }, '#' + item.workId));
+
+  if (gate) {
+    card.append(el('div', {
+      class: 'mask' + (r18g ? ' r18g' : ''),
+      onclick: (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        reveal(item, ev.currentTarget, r18g);
+      },
+    },
+      el('span', {}, r18g ? 'R-18G' : 'R-18'),
+      el('small', {}, r18g ? '二次确认' : '点击显示')));
+  }
+
+  card.append(el('div', { class: 'wf-info' },
+    el('div', { class: 'wf-title' }, item.title || `未命名 ${item.workId}`),
+    el('div', { class: 'wf-meta' },
+      el('span', {}, item.authorName || ('作者 ' + item.authorId)),
+      el('span', { class: 'pid' }, '#' + item.workId),
+      el('span', {}, isNovel(item) ? '小说' : `${item.pageCount || 1} 页`),
+      item.changed ? el('span', {}, '已更新') : null)));
+
+  return card;
+}
+
+/* ---------------------------------------------------------------- shared */
+
+/** R18：一次点击遮罩即显示；R18G：额外弹窗独立确认。 */
+function reveal(item, maskEl, r18g) {
+  if (r18g) {
+    const dlg = el('dialog', { class: 'modal-r18g' },
+      el('div', { class: 'dlg-body' },
+        el('h3', {}, '确认显示 R-18G 内容？'),
+        el('p', { class: 'small muted', style: 'margin:8px 0 0' },
+          '该作品包含重度限制级内容。此确认仅对当前作品本次显示有效。')),
+      el('div', { class: 'dlg-foot' },
+        el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
+        el('button', { class: 'btn danger', onclick: () => { maskEl.remove(); dlg.close(); } }, '我已知晓，显示')));
+    document.body.append(dlg);
+    dlg.addEventListener('close', () => dlg.remove());
+    dlg.showModal();
+    return;
+  }
+  maskEl.remove();
+}
+
+function openDetail(item) {
+  location.href = `artwork?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.workId)}`;
+}
+
+/* ---------------------------------------------------------------- 显示所有 */
+
+/**
+ * 一键解除 R-18 遮罩（R-18G 仍需逐条二次确认）。
+ * 仅作用于当前页面生命周期，不写入 localStorage。
+ */
+function bindShowAll() {
+  const btn = $('show-r18');
+
+  btn.addEventListener('click', () => {
+    if (showAllR18) return;
+
+    const dlg = el('dialog', { class: 'modal-r18g' },
+      el('div', { class: 'dlg-body' },
+        el('h3', {}, '显示所有限制级作品？'),
+        el('p', { class: 'small muted', style: 'margin:8px 0 0' },
+          '将解除本页 R-18 作品的遮罩。R-18G 作品仍需单独确认。'
+          + '此设置不会保存，刷新或重新进入页面后失效。')),
+      el('div', { class: 'dlg-foot' },
+        el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
+        el('button', { class: 'btn danger', onclick: () => {
+          dlg.close();
+          showAllR18 = true;
+          btn.disabled = true;
+          btn.textContent = '已显示所有';
+          render();
+        } }, '确认显示')));
+
+    document.body.append(dlg);
+    dlg.addEventListener('close', () => dlg.remove());
+    dlg.showModal();
+  });
+}
+
+loadDays().then(loadArtworks);
+bindShowAll();
+</script>
+</body>
+</html>

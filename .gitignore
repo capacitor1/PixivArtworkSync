@@ -1,0 +1,27 @@
+# 构建产物
+bin/
+obj/
+publish/
+*.user
+
+# 运行时生成的数据（不属于源码）
+Settings.json
+Settings.json.broken-*
+Authors.json
+SyncDatabase.json
+SyncState.json
+logs/
+updates/
+Pixiv/
+
+# 备份与临时文件
+*.tmp
+*.bak
+*.bak-*
+*.broken-*
+
+# 编辑器
+.vs/
+.vscode/
+.idea/
+*.swp

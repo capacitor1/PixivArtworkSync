@@ -1,0 +1,45 @@
+{
+  "cookie": "",
+  "saveBasePath": "",
+  "needAI": true,
+  "authorListPath": "Authors.json",
+  "apiRequestDelay": 1000,
+  "init429Delay": 30000,
+  "downloadConcurrency": 32,
+  "profile404Threshold": 3,
+  "failureRetryMs": 600000,
+  "trafficHistoryHours": 336,
+  "illust": {
+    "initialIntervalMs": 172800000,
+    "minIntervalMs": 21600000,
+    "maxIntervalMs": 2592000000,
+    "priorityInfluence": 0.6,
+    "activityReferencePerDay": 2.0,
+    "smoothing": 0.4,
+    "staleGrowth": 0.35
+  },
+  "novel": {
+    "enabled": true,
+    "initialIntervalMs": 172800000,
+    "minIntervalMs": 43200000,
+    "maxIntervalMs": 2592000000,
+    "priorityInfluence": 0.6,
+    "activityReferencePerDay": 1.0,
+    "contentChangeWeight": 2.0,
+    "smoothing": 0.4,
+    "staleGrowth": 0.35
+  },
+  "web": {
+    "enabled": true,
+    "host": "localhost",
+    "port": 59002,
+    "pathBase": "/pixiv/",
+    "adminPassword": "changeme",
+    "sessionMinutes": 240
+  },
+  "logging": {
+    "enabled": true,
+    "console": false,
+    "retainDays": 30
+  }
+}

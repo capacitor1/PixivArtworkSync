@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PixivArtworkSync · 状态</title>
+<link rel="icon" href="favicon.ico">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap">
+  <section class="card" style="margin-bottom:16px">
+    <div class="hero">
+      <div style="flex:1;min-width:240px">
+        <div class="card-sub" style="margin-bottom:6px">运行状态</div>
+        <div class="hero-status" id="hero-status">空闲中</div>
+        <div class="hero-detail" id="hero-detail">等待下一次智能同步…</div>
+      </div>
+      <div class="stat" style="min-width:150px">
+        <div class="k">运行时长</div>
+        <div class="v" id="uptime">—</div>
+      </div>
+      <div class="stat" style="min-width:150px">
+        <div class="k">本次 API 调用</div>
+        <div class="v mono" id="api-calls">—</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid cols-4" style="margin-bottom:16px">
+    <div class="stat">
+      <div class="k">累计作品</div>
+      <div class="v mono" id="total-illusts">—<small>图片</small></div>
+    </div>
+    <div class="stat">
+      <div class="k">累计小说</div>
+      <div class="v mono" id="total-novels">—<small>篇</small></div>
+    </div>
+    <div class="stat">
+      <div class="k">本次下载作品</div>
+      <div class="v mono" id="run-works">—</div>
+    </div>
+    <div class="stat">
+      <div class="k">本次下载字节</div>
+      <div class="v mono" id="run-bytes">—<small id="run-files"></small></div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:16px">
+    <div class="card-head">
+      <span class="card-title">下载速度 · 最近 24 小时</span>
+      <span class="card-sub" id="chart-hint">每小时平均字节速度</span>
+    </div>
+    <div class="chart-wrap auto"><canvas id="chart-speed"></canvas></div>
+    <div class="chart-legend">
+      <span><i style="background:var(--accent)"></i>下载速度</span>
+      <span><i class="vline" style="background:color-mix(in srgb, var(--err) 60%, transparent)"></i>现在</span>
+    </div>
+  </section>
+
+  <section class="grid cols-2" style="margin-bottom:16px">
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">实时吞吐</span>
+        <span class="card-sub">最近 60 秒</span>
+      </div>
+      <div class="grid" style="grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px">
+        <div class="stat"><div class="k">速度</div><div class="v mono" id="live-speed">—</div></div>
+        <div class="stat"><div class="k">文件/秒</div><div class="v mono" id="live-files">—</div></div>
+        <div class="stat"><div class="k">作品/秒</div><div class="v mono" id="live-works">—</div></div>
+        <div class="stat"><div class="k">作者进度</div><div class="v mono" id="live-authors">—</div></div>
+      </div>
+      <div class="chart-wrap short"><canvas id="chart-live"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title">最近日志</span>
+        <span class="card-sub">内部缓存</span>
+      </div>
+      <div class="log-list" id="logs"></div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:16px">
+    <div class="card-head">
+      <span class="card-title">未来 14 天智能计划</span>
+      <span class="card-sub" id="plan-count"></span>
+    </div>
+
+    <div class="plan-viewport" id="plan-viewport">
+      <div class="plan-labels" id="plan-labels"></div>
+      <div class="plan-tracks" id="plan-tracks">
+        <div class="plan-tracks-inner" id="plan-inner">
+          <div class="plan-axis" id="plan-axis"></div>
+          <div class="plan" id="plan"></div>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex;align-items:center;gap:16px;margin-top:12px;flex-wrap:wrap">
+      <div class="chart-legend" style="margin:0;padding-left:0">
+        <span><i style="background:var(--accent)"></i>图片同步</span>
+        <span><i style="background:var(--ok)"></i>小说同步</span>
+        <span><i class="vline" style="background:color-mix(in srgb, var(--err) 60%, transparent)"></i>今天</span>
+      </div>
+      <div class="spacer" style="flex:1"></div>
+      <button class="btn sm" id="plan-show-all" style="display:none">显示所有</button>
+      <div class="pager" id="plan-pager" style="display:none">
+        <button id="plan-prev" title="上一页">‹</button>
+        <input id="plan-page" type="text" inputmode="numeric" value="1">
+        <span class="of">/</span>
+        <span class="total" id="plan-pages">1</span>
+        <button id="plan-next" title="下一页">›</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script type="module">
+import { fmt, el, renderTopbar } from './assets/app.js';
+import { getSharedSocket, Cmd } from './assets/live.js';
+
+renderTopbar('home');
+
+const $ = id => document.getElementById(id);
+let planLanes = [];
+let planPage = 1;
+let planTotalPages = 1;
+let planTotalLanes = 0;
+let planShowAll = false;
+
+let lastStatus = null;
+let lastTraffic = null;
+let socket = null;
+
+const activityLabel = s => s.activity === 'downloading' ? '下载中' : s.activity === 'syncing' ? '同步中' : '空闲中';
+
+function drawLine(canvas, values, opts = {}) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(10, rect.width);
+  const h = Math.max(10, rect.height || 110);
+  canvas.width = w * dpr;
+  canvas.height = h * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const css = getComputedStyle(document.documentElement);
+  const line = css.getPropertyValue('--line').trim() || '#e7e5e4';
+  const ink3 = css.getPropertyValue('--ink-3').trim() || '#a8a29e';
+  const padL = 46, padR = 8, padT = 8, padB = 8;
+  const iw = w - padL - padR, ih = h - padT - padB;
+  const max = niceCeil(Math.max(1e-6, ...values));
+
+  ctx.strokeStyle = line;
+  ctx.beginPath();
+  ctx.moveTo(padL, padT + ih);
+  ctx.lineTo(padL + iw, padT + ih);
+  ctx.stroke();
+
+  ctx.fillStyle = ink3;
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillText(opts.formatY ? opts.formatY(max) : String(Math.round(max)), 5, padT + 8);
+
+  if (values.length < 2) return;
+  ctx.beginPath();
+  ctx.lineWidth = 1.8;
+  ctx.strokeStyle = opts.color || 'var(--accent)';
+  ctx.lineJoin = 'round';
+  for (let i = 0; i < values.length; i++) {
+    const x = padL + iw * (i / (values.length - 1));
+    const y = padT + ih * (1 - Math.min(1, values[i] / max));
+    i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.lineTo(padL + iw, padT + ih);
+  ctx.lineTo(padL, padT + ih);
+  ctx.closePath();
+  const grad = ctx.createLinearGradient(0, padT, 0, padT + ih);
+  grad.addColorStop(0, 'rgba(111,156,255,.25)');
+  grad.addColorStop(1, 'transparent');
+  ctx.fillStyle = grad;
+  ctx.fill();
+}
+
+function niceCeil(v) {
+  if (v <= 0) return 1;
+  const exp = Math.floor(Math.log10(v));
+  const base = Math.pow(10, exp);
+  const m = v / base;
+  const nice = m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10;
+  return nice * base;
+}
+
+const PLAN_PAGE_SIZE = 20;
+
+/** 按当前分页/展开状态请求计划数据。 */
+function requestPlan() {
+  if (!socket || !socket.ready) return;
+  socket.requestStatus(planShowAll ? 1 : planPage, planShowAll ? 0 : PLAN_PAGE_SIZE);
+}
+
+async function tick() {
+  // 状态数据只走 WebSocket。
+  if (socket && socket.ready) socket.requestStatus(planShowAll ? 1 : planPage, planShowAll ? 0 : PLAN_PAGE_SIZE);
+  setTimeout(tick, 3000);
+}
+
+function applyStatus(s) {
+  if (!s) return;
+  lastStatus = s;
+
+  $('hero-status').textContent = activityLabel(s);
+  $('hero-detail').textContent = s.currentAuthor
+    ? `${s.currentLane === 'novel' ? '小说' : '图片'} · ${s.currentAuthor} · ${s.doneAuthors}/${s.totalAuthors}`
+    : '等待下一次智能同步…';
+  $('uptime').textContent = fmt.duration(s.uptimeMs);
+  $('api-calls').textContent = fmt.num(s.runApiCalls);
+
+  $('total-illusts').innerHTML = `${fmt.num(s.totalIllusts)}<small>图片</small>`;
+  $('total-novels').innerHTML = `${fmt.num(s.totalNovels)}<small>篇</small>`;
+  $('run-works').textContent = fmt.num(s.runWorks);
+  $('run-bytes').innerHTML = `${fmt.bytes(s.runBytes)}<small>${fmt.num(s.runFiles)} 文件</small>`;
+
+  $('live-speed').textContent = fmt.speed(s.recentBytesPerSec);
+  $('live-files').textContent = s.recentFilesPerSec.toFixed(2);
+  $('live-works').textContent = s.recentWorksPerSec.toFixed(2);
+  $('live-authors').textContent = `${s.doneAuthors} / ${s.totalAuthors}`;
+
+  drawLine($('chart-live'), (s.speedSeries || []).map(v => v / 1024), {
+    formatY: v => v >= 1024 ? `${(v / 1024).toFixed(1)}M` : `${Math.round(v)}K`,
+  });
+
+  planLanes = s.schedule?.lanes || [];
+  planTotalLanes = s.schedule?.totalLanes || planLanes.length;
+  planTotalPages = s.schedule?.totalPages || 1;
+  // 分页由服务端返回的页码决定；本地切换时以本地为准。
+  if (typeof s.schedule?.page === 'number') planPage = s.schedule.page;
+
+  // “显示所有”模式下，服务端按整页返回；此处不再覆盖本地已展开的数据。
+  if (planShowAll) {
+    planPage = 1;
+  }
+
+  renderPlan();
+}
+
+function updatePager() {
+  const pager = $('plan-pager');
+  const showAllBtn = $('plan-show-all');
+
+  // 多于一页时才提供分页/展开控件。
+  const multiPage = planTotalPages > 1 || planShowAll;
+  pager.style.display = multiPage && !planShowAll ? '' : 'none';
+  showAllBtn.style.display = multiPage ? '' : 'none';
+  showAllBtn.textContent = planShowAll ? '折叠' : '显示所有';
+
+  $('plan-pages').textContent = String(planTotalPages);
+  $('plan-page').value = String(planPage);
+  $('plan-prev').disabled = planPage <= 1;
+  $('plan-next').disabled = planPage >= planTotalPages;
+}
+
+function gotoPlanPage(page) {
+  const target = Math.max(1, Math.min(planTotalPages, page));
+  if (target === planPage) return;
+  planPage = target;
+  requestPlan();
+}
+
+function bindPager() {
+  $('plan-prev').addEventListener('click', () => gotoPlanPage(planPage - 1));
+  $('plan-next').addEventListener('click', () => gotoPlanPage(planPage + 1));
+  $('plan-page').addEventListener('change', ev => {
+    const v = parseInt(ev.target.value, 10);
+    if (Number.isFinite(v)) gotoPlanPage(v);
+    else ev.target.value = String(planPage);
+  });
+  $('plan-page').addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); ev.target.blur(); }
+  });
+
+  $('plan-show-all').addEventListener('click', () => {
+    planShowAll = !planShowAll;
+    if (!planShowAll) planPage = 1;
+    requestPlan();
+  });
+}
+
+// 泳道由服务端分页提供（每页上限 100 条）。
+function renderPlan() {
+  const labelsBox = $('plan-labels');
+  const axis = $('plan-axis');
+  const box = $('plan');
+  const now = Date.now();
+  const HORIZON = 14 * 86400000;
+
+  const tracksEl = $('plan-tracks');
+  const keepScrollLeft = tracksEl.scrollLeft;
+  const totalHits = planLanes.reduce((n, l) => n + l.hits.length, 0);
+  $('plan-count').textContent = planTotalPages > 1
+    ? `${planTotalLanes} 位作者 · 第 ${planPage}/${planTotalPages} 页`
+    : `${planLanes.length} 位作者 · ${totalHits} 次同步`;
+  updatePager();
+
+  labelsBox.textContent = '';
+  axis.textContent = '';
+  box.textContent = '';
+
+  if (!planLanes.length) {
+    labelsBox.append(el('div', { class: 'empty', style: 'padding:18px 0' }, '暂无'));
+    box.append(el('div', { class: 'empty' }, '未来 14 天没有排期'));
+    $('plan-viewport').style.display = 'none';
+    return;
+  }
+  $('plan-viewport').style.display = '';
+
+  // 固定作者列的表头占位，使两侧行基线对齐。
+  labelsBox.append(el('div', {
+    style: 'height:26px;display:flex;align-items:center;border-bottom:1px solid var(--line);flex:0 0 auto',
+  }, el('span', { class: 'small muted' }, '作者')));
+
+  for (let d = 0; d <= 14; d += 2) {
+    const t = now + d * 86400000;
+    const date = new Date(t);
+    axis.append(el('span', {
+      class: d === 0 ? 'today' : '',
+      style: `left:${(d / 14) * 100}%`,
+    }, d === 0 ? '今天' : `${date.getMonth() + 1}/${date.getDate()}`));
+  }
+
+  // 泳道已由服务端分页；这里直接渲染当前页。
+  const pageLanes = planLanes;
+
+  for (const lane of pageLanes) {
+    const dotColor = `hsl(${Math.round(lane.priority / 10 * 150)}, 65%, 42%)`;
+
+    labelsBox.append(el('div', {
+      class: 'plan-label',
+      title: `${lane.name || lane.userId} · 图片间隔 ${fmt.interval(lane.illustIntervalMs)}`,
+      onclick: () => selectLane(lane.userId),
+      style: 'cursor:pointer',
+    },
+      el('span', { class: 'prio-dot', style: `background:${dotColor}` }),
+      el('b', {}, lane.name || ('作者 ' + lane.userId)),
+      el('span', { class: 'iv' }, `P${lane.priority}`)));
+
+    const track = el('div', { class: 'plan-track' });
+    track.append(el('div', { class: 'plan-today', style: 'left:0' }));
+
+    const hits = lane.hits.slice().sort((a, b) => a.atMs - b.atMs);
+
+    // 相邻到期点聚成“同步批次”，让图片/小说上下分置，避免完全重叠。
+    const batches = [];
+    for (const h of hits) {
+      const last = batches[batches.length - 1];
+      // 使用相邻间隔的一半作为聚类阈值（服务端已给出 interval）。
+      const gapMs = Math.min(6 * 3600000, Math.max(2 * 3600000,
+        Math.min(lane.illustIntervalMs, lane.novelIntervalMs || lane.illustIntervalMs) * 0.08));
+      if (last && h.atMs - last.atMs <= gapMs) last.items.push(h);
+      else batches.push({ atMs: h.atMs, items: [h] });
+    }
+
+    for (const batch of batches) {
+      const startPct = ((batch.atMs - now) / HORIZON) * 100;
+      if (startPct > 100) break;
+
+      const count = batch.items.length;
+      for (let i = 0; i < count; i++) {
+        const h = batch.items[i];
+        const isNovel = h.lane === 'novel';
+
+        // 服务端给出起止时间：前端只做百分比换算与绘制。
+        const spanMs = Math.max(1, h.endMs - h.atMs);
+        const widthPct = (spanMs / HORIZON) * 100;
+        const leftPct = Math.max(0, startPct);
+
+        track.append(el('div', {
+          class: 'plan-bar' + (isNovel ? ' novel' : '') + (h.atMs < now ? ' past' : ''),
+          style: `left:${leftPct}%;width:${widthPct}%;top:${count > 1 ? 50 + (i === 0 ? -24 : 24) : 50}%`,
+          title: `${fmt.dateTime(h.atMs)} · ${isNovel ? '小说' : '图片'} · 约 ${fmt.duration(h.durationMs)}`,
+        }));
+      }
+    }
+    box.append(track);
+  }
+
+  // 让时间轴宽度与泳道一致，并让作者列与泳道行同步垂直滚动。
+  const tracks = $('plan-tracks');
+  const inner = $('plan-inner');
+  inner.style.width = Math.max(tracks.clientWidth, 760) + 'px';
+  tracks.scrollTop = 0;
+  labelsBox.scrollTop = 0;
+  tracks.scrollLeft = keepScrollLeft;
+}
+
+/** 点击作者名在管理页定位（新标签打开）。 */
+function selectLane(userId) {
+  window.open(`admin?author=${userId}`, '_blank');
+}
+
+/** 鼠标滚轮在计划表上横向平移（无滚动条、无感滚动）。 */
+function bindPlanScroll() {
+  const tracks = $('plan-tracks');
+  const labels = $('plan-labels');
+
+  tracks.addEventListener('wheel', ev => {
+    // Shift 或纵向滚轮都转为横向平移
+    if (tracks.scrollWidth <= tracks.clientWidth) return;
+    ev.preventDefault();
+    const delta = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
+    tracks.scrollLeft += delta;
+  }, { passive: false });
+
+  tracks.addEventListener('scroll', () => {
+    labels.scrollTop = tracks.scrollTop;
+  });
+}
+
+/**
+ * 速度图状态：
+ *   raw        —— 24 小时的全部分钟数据（不丢失精度）
+ *   windowMin  —— 当前显示的分钟数（滚轮缩放）
+ *   offsetMin  —— 相对“现在”向左偏移的分钟数（拖拽平移，0 = 贴着最新数据）
+ *   pointerX   —— 鼠标在画布上的位置（用于十字线与浮窗）
+ */
+const speedState = {
+  raw: [],
+  now: Date.now(),
+  windowMin: 24 * 60,
+  minWindow: 10,
+  maxWindow: 24 * 60,
+  offsetMin: 0,
+  pointerX: null,
+  geometry: null,
+  dragging: false,
+  dragStartX: 0,
+  dragStartOffset: 0,
+};
+
+/** 把流量数据渲染成速度图（WebSocket 推送）。 */
+function applyTraffic(t) {
+  if (!t) return;
+  lastTraffic = t;
+
+  const now = t.nowMs;
+  const MINUTES = 24 * 60;
+  const minuteStartNow = Math.floor(now / 60000) * 60000;
+
+  const byStart = new Map();
+  for (const b of t.minutes || []) byStart.set(b.startMs, b);
+
+  // 保留完整分钟序列：缩放时不再损失精度。
+  const raw = [];
+  for (let i = MINUTES - 1; i >= 0; i--) {
+    const start = minuteStartNow - i * 60000;
+    const b = byStart.get(start);
+    raw.push({ start, bytes: b ? b.bytes : 0 });
+  }
+
+  speedState.raw = raw;
+  speedState.now = now;
+  updateSpeedHint();
+  renderSpeedChart();
+}
+
+async function loadTraffic() {
+  if (socket && socket.ready) socket.requestTraffic();
+}
+
+/** 按当前可视窗口取数据，并压缩到画布像素宽度。支持向左偏移浏览历史。 */
+function visibleSpeedPoints() {
+  const { raw, windowMin, offsetMin } = speedState;
+  if (!raw.length) return [];
+
+  // 窗口右端索引（不含），向左偏移 offsetMin 分钟。
+  const end = raw.length - offsetMin;
+  const start = Math.max(0, end - windowMin);
+  const slice = raw.slice(start, Math.max(start, end));
+  if (!slice.length) return [];
+
+  // 像素压缩：把窗口内的点聚合到画布宽度，取组内总和以保留峰值。
+  const canvas = $('chart-speed');
+  const width = canvas.getBoundingClientRect().width || 400;
+  const target = Math.max(40, Math.floor(width / 2));
+  const bucket = Math.max(1, Math.ceil(slice.length / target));
+
+  const out = [];
+  for (let i = 0; i < slice.length; i += bucket) {
+    const group = slice.slice(i, i + bucket);
+    const bytes = group.reduce((s, g) => s + g.bytes, 0);
+    out.push({
+      t: group[group.length - 1].start,
+      t0: group[0].start,
+      minutes: group.length,
+      speed: bytes / (group.length * 60), // 字节/秒
+    });
+  }
+  return out;
+}
+
+/** 把偏移量夹紧到合法范围（0 ～ 总时长 - 窗口时长）。 */
+function clampSpeedOffset(offsetMin) {
+  const maxOffset = Math.max(0, speedState.raw.length - speedState.windowMin);
+  return Math.max(0, Math.min(maxOffset, Math.round(offsetMin)));
+}
+
+/** 把窗口分钟数格式化成坐标轴刻度。 */
+function speedAxisLabels(windowMin, offsetMin = 0) {
+  const steps = 4;
+  const labels = [];
+  for (let i = steps; i >= 0; i--) {
+    const minsAgo = offsetMin + Math.round(windowMin * (i / steps));
+    if (minsAgo === 0) { labels.push('现在'); continue; }
+    if (minsAgo >= 60) {
+      const hours = minsAgo / 60;
+      labels.push(Number.isInteger(hours) ? `-${hours}h` : `-${hours.toFixed(1)}h`);
+    } else {
+      labels.push(`-${minsAgo}m`);
+    }
+  }
+  return labels;
+}
+
+function fmtSpeed(v) {
+  if (v >= 1048576) return `${(v / 1048576).toFixed(2)} MB/s`;
+  if (v >= 1024) return `${(v / 1024).toFixed(1)} KB/s`;
+  return `${Math.round(v)} B/s`;
+}
+
+/** 绘制速度折线。全部由前端完成（缩放精度 + 悬停提示）。 */
+function renderSpeedChart() {
+  const canvas = $('chart-speed');
+  const points = visibleSpeedPoints();
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(10, rect.width);
+  const h = Math.max(10, rect.height);
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const css = getComputedStyle(document.documentElement);
+  const line = css.getPropertyValue('--line').trim() || '#e7e5e4';
+  const ink3 = css.getPropertyValue('--ink-3').trim() || '#a8a29e';
+  const accent = css.getPropertyValue('--accent').trim() || '#2f6feb';
+  const err = css.getPropertyValue('--err').trim() || '#b91c1c';
+  const ink = css.getPropertyValue('--ink').trim() || '#1c1b1a';
+  const panel = css.getPropertyValue('--panel').trim() || '#fff';
+
+  const padL = 62, padR = 14, padT = 14, padB = 24;
+  const iw = w - padL - padR;
+  const ih = h - padT - padB;
+
+  const max = niceCeil(Math.max(1e-6, ...points.map(p => p.speed)));
+
+  // 网格 + Y 轴
+  ctx.strokeStyle = line;
+  ctx.lineWidth = 1;
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.fillStyle = ink3;
+  for (let g = 0; g <= 4; g++) {
+    const y = padT + ih * (g / 4);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + iw, y);
+    ctx.stroke();
+
+    const v = max * (1 - g / 4);
+    ctx.fillText(v >= 1048576 ? `${(v / 1048576).toFixed(1)}M`
+      : v >= 1024 ? `${Math.round(v / 1024)}K` : `${Math.round(v)}B`, 6, y + 3);
+  }
+
+  const xAt = i => padL + iw * (points.length === 1 ? 0.5 : i / Math.max(1, points.length - 1));
+  const yAt = v => padT + ih * (1 - Math.min(1, v / max));
+
+  speedState.geometry = { padL, padR, padT, padB, iw, ih, w, h, xAt, yAt };
+
+  if (points.length >= 2) {
+    // 面积
+    ctx.beginPath();
+    ctx.moveTo(xAt(0), padT + ih);
+    for (let i = 0; i < points.length; i++) ctx.lineTo(xAt(i), yAt(points[i].speed));
+    ctx.lineTo(xAt(points.length - 1), padT + ih);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + ih);
+    grad.addColorStop(0, 'rgba(111,156,255,.28)');
+    grad.addColorStop(1, 'rgba(111,156,255,0)');
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // 折线
+    ctx.beginPath();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = accent;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (let i = 0; i < points.length; i++) {
+      const x = xAt(i), y = yAt(points[i].speed);
+      i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  // 时间刻度（随缩放窗口变化）
+  ctx.fillStyle = ink3;
+  const labels = speedAxisLabels(speedState.windowMin, speedState.offsetMin);
+  for (let i = 0; i < labels.length; i++) {
+    const x = padL + iw * (i / (labels.length - 1));
+    ctx.fillText(labels[i], Math.min(x, w - padR - 34), h - 7);
+  }
+
+  // 鼠标悬停：竖线 + 数值浮窗
+  const px = speedState.pointerX;
+  if (px !== null && points.length) {
+    const t = (px - padL) / iw;
+    if (t >= -0.02 && t <= 1.02) {
+      const idx = Math.round(Math.max(0, Math.min(1, t)) * (points.length - 1));
+      const p = points[idx];
+      const x = xAt(idx);
+      const y = yAt(p.speed);
+
+      // 竖线
+      ctx.strokeStyle = ink3;
+      ctx.globalAlpha = .55;
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + ih);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      // 数据点
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 浮窗
+      const timeText = new Date(p.t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+      const l1 = timeText;
+      const l2 = fmtSpeed(p.speed);
+
+      ctx.font = '11px ui-monospace, monospace';
+      const tw = Math.max(ctx.measureText(l1).width, ctx.measureText(l2).width) + 18;
+      const th = 36;
+
+      let bx = x + 12;
+      if (bx + tw > w - 4) bx = x - tw - 12;
+      const by = Math.max(padT + 2, Math.min(padT + ih - th - 2, y - th / 2));
+
+      ctx.fillStyle = panel;
+      ctx.globalAlpha = .96;
+      ctx.fillRect(bx, by, tw, th);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = line;
+      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, th - 1);
+
+      ctx.fillStyle = ink3;
+      ctx.fillText(l1, bx + 9, by + 15);
+      ctx.fillStyle = ink;
+      ctx.fillText(l2, bx + 9, by + 29);
+    }
+  }
+}
+
+function applyLogs(logs) {
+  const box = $('logs');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+
+  box.textContent = '';
+  if (!logs || !logs.length) {
+    box.append(el('div', { class: 'empty', style: 'padding:30px' }, '暂无日志'));
+    return;
+  }
+
+  for (const l of logs) {
+    const color = l.level === 'ERROR' ? 'var(--err)' : l.level === 'WARN' ? 'var(--warn)' : 'var(--ink-3)';
+    box.append(el('div', {},
+      el('span', { class: 'log-time', style: `color:${color}` }, fmt.time(l.atMs)),
+      el('span', { class: 'log-cat' }, l.category),
+      el('span', { class: 'log-msg' }, l.message)));
+  }
+
+  // 仅在用户本来就停留在底部时跟随最新日志，避免打断向上翻阅。
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function loadLogs() {
+  if (socket && socket.ready) socket.requestLogs(40);
+}
+
+/* ---------------------------------------------------------------- realtime */
+
+function connectLive() {
+  // 共享连接：顶栏与页面主体复用同一条 WebSocket。
+  socket = getSharedSocket();
+
+  socket.on(Cmd.StatusResponse, applyStatus);
+  socket.on(Cmd.TrafficResponse, applyTraffic);
+  socket.on(Cmd.LogsResponse, applyLogs);
+
+  socket.on(Cmd.HelloAck, () => {
+    requestPlan();
+    socket.requestTraffic();
+    socket.requestLogs(40);
+  });
+}
+
+/** 速度图交互：滚轮缩放 + 拖拽平移 + 鼠标十字线。全部在前端完成。 */
+function bindSpeedChart() {
+  const canvas = $('chart-speed');
+  if (!canvas) return;
+
+  // 滚轮缩放：向上滚动放大（窗口变短），向下缩小。
+  // 缩放锚定在鼠标位置，这样能“对准”某个时刻继续放大。
+  canvas.addEventListener('wheel', ev => {
+    ev.preventDefault();
+
+    const rect = canvas.getBoundingClientRect();
+    const g = speedState.geometry;
+    const oldWindow = speedState.windowMin;
+    const dir = ev.deltaY < 0 ? 0.8 : 1.25;
+    const next = Math.round(
+      Math.max(speedState.minWindow, Math.min(speedState.maxWindow, oldWindow * dir)));
+    if (next === oldWindow) return;
+
+    // 鼠标在时间轴中的相对位置（0 = 最左，1 = 最右）
+    let ratio = 1;
+    if (g && g.iw > 0) {
+      ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left - g.padL) / g.iw));
+    }
+
+    // 保持指针下的那个时刻不动：重新计算向左的偏移。
+    const pointerMinFromRight = oldWindow * (1 - ratio) + speedState.offsetMin;
+    const nextRatioFromRight = 1 - ratio;
+    speedState.windowMin = next;
+    speedState.offsetMin = clampSpeedOffset(pointerMinFromRight - next * nextRatioFromRight);
+
+    updateSpeedHint();
+    renderSpeedChart();
+  }, { passive: false });
+
+  // 拖拽平移：按住左键左右拖动浏览历史。
+  canvas.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0) return;
+    const g = speedState.geometry;
+    if (!g || g.iw <= 0) return;
+
+    speedState.dragging = true;
+    speedState.dragStartX = ev.clientX;
+    speedState.dragStartOffset = speedState.offsetMin;
+    canvas.style.cursor = 'grabbing';
+    canvas.setPointerCapture?.(ev.pointerId);
+    ev.preventDefault();
+  });
+
+  canvas.addEventListener('pointermove', ev => {
+    const rect = canvas.getBoundingClientRect();
+    speedState.pointerX = ev.clientX - rect.left;
+
+    if (speedState.dragging) {
+      const g = speedState.geometry;
+      if (g && g.iw > 0) {
+        // 向右拖动 = 往过去看，所以 offset 增加。
+        const minutesPerPx = speedState.windowMin / g.iw;
+        const deltaMin = (ev.clientX - speedState.dragStartX) * minutesPerPx;
+        speedState.offsetMin = clampSpeedOffset(speedState.dragStartOffset + deltaMin);
+      }
+      // 拖拽时隐藏浮窗，避免干扰。
+      speedState.pointerX = null;
+    }
+
+    renderSpeedChart();
+  });
+
+  const endDrag = () => {
+    if (!speedState.dragging) return;
+    speedState.dragging = false;
+    canvas.style.cursor = '';
+    updateSpeedHint();
+    renderSpeedChart();
+  };
+
+  canvas.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('pointercancel', endDrag);
+  canvas.addEventListener('lostpointercapture', endDrag);
+
+  canvas.addEventListener('pointerleave', () => {
+    if (speedState.dragging) return;
+    speedState.pointerX = null;
+    renderSpeedChart();
+  });
+
+  // 双击复位到 24 小时并回到最新。
+  canvas.addEventListener('dblclick', () => {
+    speedState.windowMin = speedState.maxWindow;
+    speedState.offsetMin = 0;
+    updateSpeedHint();
+    renderSpeedChart();
+  });
+}
+
+/** 进度提示：告诉用户当前缩放窗口与浏览位置。 */
+function updateSpeedHint() {
+  const hint = $('chart-hint');
+  if (!hint) return;
+
+  const windowMin = speedState.windowMin;
+  const offsetMin = speedState.offsetMin;
+
+  if (windowMin >= 1440 && offsetMin === 0) {
+    hint.textContent = '最近 24 小时 · 滚轮缩放 · 拖拽平移';
+    return;
+  }
+
+  const span = windowMin >= 60
+    ? `${(windowMin / 60).toFixed(windowMin % 60 === 0 ? 0 : 1)} 小时`
+    : `${windowMin} 分钟`;
+
+  if (offsetMin === 0) {
+    hint.textContent = `最近 ${span} · 双击复位`;
+    return;
+  }
+
+  // 显示窗口所在的绝对时间段
+  const endMs = speedState.now - offsetMin * 60000;
+  const startMs = endMs - windowMin * 60000;
+  const fmtT = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  hint.textContent = `${fmtT(startMs)} – ${fmtT(endMs)} · ${span} · 双击复位`;
+}
+
+tick();
+bindPlanScroll();
+bindPager();
+bindSpeedChart();
+connectLive();
+setInterval(loadLogs, 10000);
+window.addEventListener('resize', () => { renderSpeedChart(); renderPlan(); });
+</script>
+</body>
+</html>
+

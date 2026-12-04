@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管理 · PixivArtworkSync</title>
+<link rel="icon" href="favicon.ico">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="wrap">
+  <div id="login" style="display:none">
+    <div class="card login-box">
+      <h2 style="margin:0 0 20px;font-size:20px;letter-spacing:-.3px">管理员登录</h2>
+      <div class="field">
+        <label>密码</label>
+        <input type="password" id="password" placeholder="输入管理密码" autocomplete="current-password">
+      </div>
+      <button class="btn primary" id="login-btn" style="width:100%">登录</button>
+      <p class="small" id="login-error" style="color:var(--err);margin:12px 0 0;display:none"></p>
+    </div>
+  </div>
+
+  <div id="panel" style="display:none">
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;flex-wrap:wrap">
+      <div>
+        <h2 style="margin:0;font-size:22px;letter-spacing:-.4px">作者数据库</h2>
+        <p class="small muted" style="margin:3px 0 0">增删改作者、调整优先级（0–10，越高越频繁）。</p>
+      </div>
+      <div class="spacer" style="flex:1"></div>
+      <button class="btn" id="run-now">立即同步</button>
+      <button class="btn primary" id="add-author">添加作者</button>
+      <button class="btn" id="logout">退出</button>
+    </div>
+
+    <div class="card flush">
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>作者</th>
+              <th>优先级</th>
+              <th>图片间隔</th>
+              <th>下次图片</th>
+              <th>小说间隔</th>
+              <th>状态</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="author-rows"></tbody>
+        </table>
+      </div>
+      <div id="empty" class="empty" style="display:none">还没有作者，点击右上角“添加作者”。</div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head"><span class="card-title">运行设置（只读）</span></div>
+      <div id="settings" class="small muted"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { api, fmt, el, renderTopbar, toast } from './assets/app.js';
+
+renderTopbar('admin');
+
+const $ = id => document.getElementById(id);
+
+async function checkSession() {
+  const s = await api.get('api/admin/session');
+  $('login').style.display = s.authenticated ? 'none' : '';
+  $('panel').style.display = s.authenticated ? '' : 'none';
+  if (s.authenticated) {
+    await loadAuthors();
+    await loadSettings();
+  }
+}
+
+$('login-btn').addEventListener('click', async () => {
+  const password = $('password').value;
+  const err = $('login-error');
+  err.style.display = 'none';
+  try {
+    await api.send('api/admin/login', 'POST', { password });
+    $('password').value = '';
+    await checkSession();
+  } catch (e) {
+    err.textContent = e.status === 429 ? '尝试过多，请稍后再试' : '密码错误';
+    err.style.display = '';
+  }
+});
+$('password').addEventListener('keydown', e => { if (e.key === 'Enter') $('login-btn').click(); });
+
+$('logout').addEventListener('click', async () => {
+  await api.send('api/admin/logout', 'POST');
+  await checkSession();
+});
+
+$('run-now').addEventListener('click', async () => {
+  await api.send('api/admin/run', 'POST');
+  toast('已触发同步');
+});
+
+let authors = [];
+
+async function loadAuthors() {
+  authors = await api.get('api/admin/authors');
+  const rows = $('author-rows');
+  rows.textContent = '';
+
+  if (!authors.length) {
+    $('empty').style.display = '';
+    return;
+  }
+  $('empty').style.display = 'none';
+
+  for (const a of authors) {
+    rows.append(el('tr', {},
+      el('td', {},
+        el('div', { style: 'font-weight:600' }, a.name || `作者 ${a.userId}`),
+        el('div', { class: 'small muted' }, `#${a.userId}${a.note ? ' · ' + a.note : ''}`)),
+      el('td', {},
+        el('div', { class: 'prio' },
+          el('div', { class: 'prio-bar' }, el('i', { style: `width:${a.priority * 10}%` })),
+          el('span', { class: 'small mono' }, String(a.priority)))),
+      el('td', { class: 'mono small' }, fmt.interval(a.illust.intervalMs)),
+      el('td', { class: 'mono small' }, fmt.dateTime(a.illust.nextDueAtMs)),
+      el('td', { class: 'mono small' }, a.novel.intervalMs ? fmt.interval(a.novel.intervalMs) : '—'),
+      el('td', {},
+        a.enabled
+          ? el('span', { class: 'small', style: 'color:var(--ok)' }, '启用')
+          : el('span', { class: 'small', style: 'color:var(--ink-3)' }, '暂停'),
+        a.profile404Count ? el('span', { class: 'badge chg', style: 'margin-left:6px' }, `404×${a.profile404Count}`) : null),
+      el('td', {},
+        el('div', { class: 'row-actions' },
+          el('button', { class: 'btn sm', onclick: () => editAuthor(a) }, '编辑'),
+          el('button', { class: 'btn sm', onclick: () => runAuthor(a) }, '同步'),
+          el('button', { class: 'btn sm danger', onclick: () => removeAuthor(a) }, '删除')))));
+  }
+}
+
+async function runAuthor(a) {
+  try {
+    await api.send(`api/admin/authors/${a.userId}/run`, 'POST');
+    toast(`已排队同步 ${a.name || a.userId}`);
+  } catch (e) { toast('操作失败'); }
+}
+
+function editAuthor(a) {
+  const input = el('input', { type: 'number', min: '0', max: '10', value: String(a.priority) });
+  const enabled = el('input', { type: 'checkbox', checked: a.enabled ? 'checked' : null });
+  const name = el('input', { type: 'text', value: a.name || '', placeholder: '作者名' });
+  const note = el('input', { type: 'text', value: a.note || '', placeholder: '备注（可选）' });
+  const novelsOpts = [
+    ['', '跟随全局'], ['true', '启用'], ['false', '禁用']
+  ];
+  const novels = el('select', {}, novelsOpts.map(([v, t]) => el('option', { value: v, selected: String(a.novelsEnabled ?? '') === v ? 'selected' : null }, t)));
+
+  const dlg = el('dialog', {},
+    el('div', { class: 'dlg-body' },
+      el('h3', {}, '编辑作者'),
+      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, `#${a.userId}`),
+      el('div', { class: 'field' }, el('label', {}, '作者名'), name),
+      el('div', { class: 'field' }, el('label', {}, '优先级（0–10）'), input),
+      el('div', { class: 'field' }, el('label', {}, '小说同步'), novels),
+      el('div', { class: 'field' }, el('label', {}, '备注'), note),
+      el('div', { class: 'field', style: 'display:flex;gap:8px;align-items:center' }, enabled, el('label', { style: 'margin:0' }, '启用该作者'))),
+    el('div', { class: 'dlg-foot' },
+      el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
+      el('button', { class: 'btn primary', onclick: async () => {
+        const payload = {
+          name: name.value || null,
+          priority: Math.max(0, Math.min(10, Number(input.value) || 0)),
+          enabled: enabled.checked,
+          novelsEnabled: novels.value === '' ? null : novels.value === 'true',
+          note: note.value || null,
+        };
+        try {
+          await api.send(`api/admin/authors/${a.userId}`, 'PATCH', payload);
+          dlg.close();
+          toast('已保存');
+          await loadAuthors();
+        } catch { toast('保存失败'); }
+      } }, '保存')));
+
+  document.body.append(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.showModal();
+}
+
+function addAuthorModal() {
+  const id = el('input', { type: 'text', placeholder: 'Pixiv 用户 ID 或主页链接' });
+  const name = el('input', { type: 'text', placeholder: '作者名（可留空，同步时自动获取）' });
+  const priority = el('input', { type: 'number', min: '0', max: '10', value: '0' });
+
+  const dlg = el('dialog', {},
+    el('div', { class: 'dlg-body' },
+      el('h3', {}, '添加作者'),
+      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, '支持 https://www.pixiv.net/users/123 形式。'),
+      el('div', { class: 'field' }, el('label', {}, '用户 ID / 链接'), id),
+      el('div', { class: 'field' }, el('label', {}, '作者名'), name),
+      el('div', { class: 'field' }, el('label', {}, '优先级（0–10）'), priority)),
+    el('div', { class: 'dlg-foot' },
+      el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
+      el('button', { class: 'btn primary', onclick: async () => {
+        const parsed = parseUserId(id.value);
+        if (!parsed) { toast('无效的用户 ID'); return; }
+        try {
+          await api.send('api/admin/authors', 'POST', {
+            userId: parsed,
+            name: name.value || null,
+            priority: Math.max(0, Math.min(10, Number(priority.value) || 0)),
+            enabled: true,
+          });
+          dlg.close();
+          toast('已添加');
+          await loadAuthors();
+        } catch (e) {
+          toast(e.status === 409 ? '该作者已存在' : '添加失败');
+        }
+      } }, '添加')));
+
+  document.body.append(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.showModal();
+  id.focus();
+}
+
+function parseUserId(raw) {
+  if (!raw) return null;
+  const m = raw.match(/(?:users\/)?(\d{3,})/);
+  return m ? Number(m[1]) : null;
+}
+
+function removeAuthor(a) {
+  const dlg = el('dialog', {},
+    el('div', { class: 'dlg-body' },
+      el('h3', {}, '删除作者？'),
+      el('p', { class: 'small muted', style: 'margin:8px 0 0' },
+        `将从作者列表与同步数据库中移除「${a.name || a.userId}」。已下载的本地文件不会被删除。`)),
+    el('div', { class: 'dlg-foot' },
+      el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
+      el('button', { class: 'btn danger', onclick: async () => {
+        try {
+          await api.send(`api/admin/authors/${a.userId}`, 'DELETE');
+          dlg.close();
+          toast('已删除');
+          await loadAuthors();
+        } catch { toast('删除失败'); }
+      } }, '删除')));
+  document.body.append(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.showModal();
+}
+
+$('add-author').addEventListener('click', addAuthorModal);
+
+async function loadSettings() {
+  try {
+    const s = await api.get('api/admin/settings');
+    const box = $('settings');
+    box.textContent = '';
+    const rows = [
+      ['保存目录', s.saveBasePath],
+      ['下载并发', String(s.downloadConcurrency)],
+      ['API 间隔', `${s.apiRequestDelay} ms`],
+      ['429 初始等待', `${s.init429Delay} ms`],
+      ['404 删除阈值', `${s.profile404Threshold} 次`],
+      ['图片间隔范围', `${fmt.interval(s.illust.minIntervalMs)} – ${fmt.interval(s.illust.maxIntervalMs)}（初始 ${fmt.interval(s.illust.initialIntervalMs)}）`],
+      ['小说间隔范围', `${fmt.interval(s.novel.minIntervalMs)} – ${fmt.interval(s.novel.maxIntervalMs)}（初始 ${fmt.interval(s.novel.initialIntervalMs)}）`],
+      ['访问地址', `${s.web.host}:${s.web.port}${s.web.pathBase}`],
+      ['需要 AI 作品', s.needAI ? '是' : '否'],
+    ];
+    for (const [k, v] of rows) {
+      box.append(el('div', { style: 'display:flex;justify-content:space-between;gap:18px;padding:6px 0;border-bottom:1px dashed var(--line)' },
+        el('span', {}, k), el('span', { class: 'mono', style: 'color:var(--ink)' }, v)));
+    }
+  } catch { }
+}
+
+checkSession();
+</script>
+</body>
+</html>
