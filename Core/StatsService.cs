@@ -14,21 +14,31 @@ public enum PasActivity
 /// 运行期统计。控制台默认不输出，所有实时数据都由 Web 页面读取这里。
 ///
 /// 两套计数器：
-///  - lifetime：单调递增，仅用于计算流量桶的增量（重启后从 0 开始）。
+///  - lifetime：单调递增，用于速度采样与流量桶增量（重启后从 0 开始）。
 ///  - run：每次同步开始清零，用于“本次运行”展示。
-/// 速度按“两次数据变更之间的增量 / 间隔”计算瞬时值，再做极短滑动平均，
-/// 避免单个 256KB 块造成尖峰；不做 60 秒窗口平均，因此不会明显滞后于实际速度。
+///
+/// 速度采用“瞬时值”：
+///  - 采样点由真实的字节写入事件驱动（<see cref="RecordDownloadedBytes"/>），
+///    而不是只由 2 秒一次的定时器驱动，因此采样密度跟随实际下载速率；
+///  - 计算区间是“窗口前最后一个点 → 当前点”，即使窗口内只剩 1 个采样点也能得出正确速率；
+///  - 不做 60 秒平均，因此不会明显滞后于实际速度。
 /// </summary>
 public sealed class StatsService
 {
-    /// <summary>瞬时速度的滑动平均窗口：只抹平 1 秒内的抖动。</summary>
-    private const long InstantWindowMs = 1000;
+    /// <summary>瞬时速度的统计窗口。</summary>
+    private const long InstantWindowMs = 2000;
+
+    /// <summary>窗口内最多保留的采样点数，防止高并发下无限增长。</summary>
+    private const int MaxSamples = 4096;
 
     private readonly object _gate = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
-    /// <summary>最近 1 秒内的采样点，用于瞬时速度。</summary>
-    private readonly Queue<(long T, long Bytes, long Files, long Works)> _window = new();
+    /// <summary>窗口内的累计字节采样（lifetime 值）。</summary>
+    private readonly Queue<Sample> _window = new();
+
+    /// <summary>窗口之外、最近的一个采样点，作为计算区间起点。</summary>
+    private Sample? _baseline;
 
     private readonly List<double> _speedSeries = [];
 
@@ -74,43 +84,90 @@ public sealed class StatsService
 
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+    private readonly record struct Sample(long T, long Bytes, long Files, long Works);
+
     /// <summary>
-    /// 瞬时速度：只统计最近 1 秒内的增量。
-    ///
-    /// 之前的实现是“最近 60 秒平均”，空闲叠加下载时会被严重稀释，
-    /// 显示速度远低于实际吞吐。这里改为短窗口，接近即时读数。
+    /// 记录一个速度采样点。采样只在数据真正变化时写入，
+    /// 因此窗口内的点数取决于真实流量，与定时器频率无关。
     /// </summary>
-    private double SpeedLocked()
+    private void AddSampleLocked()
     {
         var now = Now;
-        var cutoff = now - InstantWindowMs;
-        while (_window.Count > 0 && _window.Peek().T < cutoff) _window.Dequeue();
 
-        if (_window.Count < 2) return 0;
+        // 同一毫秒内的多次写入合并为一个点：直接更新最后一点的累计值。
+        // 这能避免“时间差为 0 导致速度虚高”。
+        if (_window.Count > 0)
+        {
+            var tail = _window.Last();
+            if (tail.T == now)
+            {
+                _window.Dequeue();
+                _window.Enqueue(tail with { Bytes = _lifeBytes, Files = _lifeFiles, Works = _lifeWorks });
+                return;
+            }
+        }
 
-        var first = _window.Peek();
-        var last = _window.Last();
-        var seconds = Math.Max(0.05, (last.T - first.T) / 1000.0);
-        return Math.Max(0, last.Bytes - first.Bytes) / seconds;
+        _window.Enqueue(new Sample(now, _lifeBytes, _lifeFiles, _lifeWorks));
+        TrimWindowLocked(now);
     }
 
-    private double RateLocked(Func<(long T, long Bytes, long Files, long Works), long> selector)
+    /// <summary>丢弃窗口外的采样，并保留最近的丢弃项作为计算基线。</summary>
+    private void TrimWindowLocked(long now)
+    {
+        var cutoff = now - InstantWindowMs;
+
+        // 至少保留 1 个窗口内的点。
+        while (_window.Count > 1 && _window.Peek().T < cutoff)
+        {
+            _baseline = _window.Dequeue();
+        }
+
+        while (_window.Count > MaxSamples)
+        {
+            _baseline = _window.Dequeue();
+        }
+    }
+
+    /// <summary>计算某段时间内的平均速率。</summary>
+    private double RateLocked()
     {
         var now = Now;
-        var cutoff = now - InstantWindowMs;
-        while (_window.Count > 0 && _window.Peek().T < cutoff) _window.Dequeue();
+        TrimWindowLocked(now);
 
-        if (_window.Count < 2) return 0;
+        if (_window.Count == 0) return 0;
 
-        var first = _window.Peek();
-        var last = _window.Last();
-        var seconds = Math.Max(0.05, (last.T - first.T) / 1000.0);
-        return Math.Max(0, selector(last) - selector(first)) / seconds;
+        var last = _window.Peek();
+        foreach (var s in _window) last = s;
+
+        var start = _baseline ?? _window.Peek();
+
+        // 用真实经过时间；同一毫秒内多次写入时给一个极小的下限，避免除零，
+        // 但下限足够小，不会把偶发突发放大成天文数字。
+        var seconds = Math.Max(0.001, (last.T - start.T) / 1000.0);
+
+        return Math.Max(0, last.Bytes - start.Bytes) / seconds;
     }
 
-    public double RecentBytesPerSecond { get { lock (_gate) return SpeedLocked(); } }
-    public double RecentFilesPerSecond { get { lock (_gate) return RateLocked(x => x.Files); } }
-    public double RecentWorksPerSecond { get { lock (_gate) return RateLocked(x => x.Works); } }
+    /// <summary>文件速率与作品速率复用同一区间，只是取不同字段。</summary>
+    private double RateOfLocked(Func<Sample, long> selector)
+    {
+        var now = Now;
+        TrimWindowLocked(now);
+
+        if (_window.Count == 0) return 0;
+
+        var last = _window.Peek();
+        foreach (var s in _window) last = s;
+
+        var start = _baseline ?? _window.Peek();
+        var seconds = Math.Max(0.001, (last.T - start.T) / 1000.0);
+
+        return Math.Max(0, selector(last) - selector(start)) / seconds;
+    }
+
+    public double RecentBytesPerSecond { get { lock (_gate) return RateLocked(); } }
+    public double RecentFilesPerSecond { get { lock (_gate) return RateOfLocked(x => x.Files); } }
+    public double RecentWorksPerSecond { get { lock (_gate) return RateOfLocked(x => x.Works); } }
 
     public long UpdatedAtMs { get { lock (_gate) return _lastActivityMs; } }
 
@@ -141,10 +198,10 @@ public sealed class StatsService
             _runApiCalls = 0;
 
             _window.Clear();
-            _window.Enqueue((Now, _lifeBytes, _lifeFiles, _lifeWorks));
-            _sampledBytes = _lifeBytes;
-            _sampledFiles = _lifeFiles;
-            _sampledWorks = _lifeWorks;
+            _baseline = null;
+
+            // 新运行的起点：立即写一个采样，避免首帧速度为 0。
+            AddSampleLocked();
         }
     }
 
@@ -204,6 +261,9 @@ public sealed class StatsService
                 Activity = PasActivity.Downloading;
                 _statusText = "downloading";
             }
+
+            // 关键：速度采样挂在真实写入事件上。
+            AddSampleLocked();
         }
     }
 
@@ -214,6 +274,7 @@ public sealed class StatsService
             _runFiles++;
             _lifeFiles++;
             _lastActivityMs = Now;
+            AddSampleLocked();
         }
     }
 
@@ -224,25 +285,30 @@ public sealed class StatsService
             _runWorks++;
             _lifeWorks++;
             _lastActivityMs = Now;
+            AddSampleLocked();
         }
     }
 
-    /// <summary>高频调用只更新时间点，真正采样由 SampleTick 完成。</summary>
+    /// <summary>高频调用只更新时间点。</summary>
     public void NotifyProgress()
     {
         lock (_gate) _lastActivityMs = Now;
     }
 
-    /// <summary>每 2 秒左右调用：记录速度样本，并把 lifetime 增量累加进分钟/小时桶。</summary>
+    /// <summary>
+    /// 每 2 秒左右调用：写入一个采样点（保证空闲时也有时间基准），
+    /// 并把 lifetime 增量累加进分钟/小时桶。
+    /// </summary>
     public void SampleTick(TrafficHistory history)
     {
         lock (_gate)
         {
             var now = Now;
-            _window.Enqueue((now, _runBytes, _runFiles, _runWorks));
-            while (_window.Count > 0 && _window.Peek().T < now - 120_000) _window.Dequeue();
 
-            var speed = SpeedLocked();
+            // 无论是否有流量，都打一个点，让速度计算始终有可用的区间起点。
+            AddSampleLocked();
+
+            var speed = RateLocked();
             _speedSeries.Add(Math.Round(speed, 1));
             if (_speedSeries.Count > 120) _speedSeries.RemoveRange(0, _speedSeries.Count - 120);
 
@@ -296,9 +362,9 @@ public sealed class StatsService
                 _runFiles,
                 _runWorks,
                 _runApiCalls,
-                Math.Round(SpeedLocked(), 1),
-                Math.Round(RateLocked(x => x.Files), 3),
-                Math.Round(RateLocked(x => x.Works), 3),
+                Math.Round(RateLocked(), 1),
+                Math.Round(RateOfLocked(x => x.Files), 3),
+                Math.Round(RateOfLocked(x => x.Works), 3),
                 TotalIllusts,
                 TotalNovels,
                 UptimeMs,
@@ -308,4 +374,3 @@ public sealed class StatsService
         }
     }
 }
-

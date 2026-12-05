@@ -739,7 +739,9 @@ function renderSpeedChart() {
 
 function applyLogs(logs) {
   const box = $('logs');
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+
+  // 日志按“最新在前”渲染，因此跟随最新日志应保持在顶部。
+  const atTop = box.scrollTop < 24;
 
   box.textContent = '';
   if (!logs || !logs.length) {
@@ -755,8 +757,8 @@ function applyLogs(logs) {
       el('span', { class: 'log-msg' }, l.message)));
   }
 
-  // 仅在用户本来就停留在底部时跟随最新日志，避免打断向上翻阅。
-  if (atBottom) box.scrollTop = box.scrollHeight;
+  // 用户本来停留在顶部时才跟随；向上翻阅历史时不要打断。
+  if (atTop) box.scrollTop = 0;
 }
 
 async function loadLogs() {
