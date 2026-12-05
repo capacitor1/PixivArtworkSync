@@ -150,7 +150,6 @@ async function runAuthor(a) {
 function editAuthor(a) {
   const input = el('input', { type: 'number', min: '0', max: '10', value: String(a.priority) });
   const enabled = el('input', { type: 'checkbox', checked: a.enabled ? 'checked' : null });
-  const name = el('input', { type: 'text', value: a.name || '', placeholder: '作者名' });
   const note = el('input', { type: 'text', value: a.note || '', placeholder: '备注（可选）' });
   const novelsOpts = [
     ['', '跟随全局'], ['true', '启用'], ['false', '禁用']
@@ -160,8 +159,10 @@ function editAuthor(a) {
   const dlg = el('dialog', {},
     el('div', { class: 'dlg-body' },
       el('h3', {}, '编辑作者'),
-      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, `#${a.userId}`),
-      el('div', { class: 'field' }, el('label', {}, '作者名'), name),
+      el('p', { class: 'small muted', style: 'margin:2px 0 12px' }, `#${a.userId}`),
+      el('div', { class: 'field' },
+        el('label', {}, '作者名'),
+        el('div', { class: 'readonly-name' }, a.name || '（同步后自动获取）')),
       el('div', { class: 'field' }, el('label', {}, '优先级（0–10）'), input),
       el('div', { class: 'field' }, el('label', {}, '小说同步'), novels),
       el('div', { class: 'field' }, el('label', {}, '备注'), note),
@@ -169,8 +170,8 @@ function editAuthor(a) {
     el('div', { class: 'dlg-foot' },
       el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
       el('button', { class: 'btn primary', onclick: async () => {
+        // 不提交 name：作者名只由作者决定，界面不提供修改入口。
         const payload = {
-          name: name.value || null,
           priority: Math.max(0, Math.min(10, Number(input.value) || 0)),
           enabled: enabled.checked,
           novelsEnabled: novels.value === '' ? null : novels.value === 'true',
@@ -191,15 +192,13 @@ function editAuthor(a) {
 
 function addAuthorModal() {
   const id = el('input', { type: 'text', placeholder: 'Pixiv 用户 ID 或主页链接' });
-  const name = el('input', { type: 'text', placeholder: '作者名（可留空，同步时自动获取）' });
   const priority = el('input', { type: 'number', min: '0', max: '10', value: '0' });
 
   const dlg = el('dialog', {},
     el('div', { class: 'dlg-body' },
       el('h3', {}, '添加作者'),
-      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, '支持 https://www.pixiv.net/users/123 形式。'),
+      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, '支持 https://www.pixiv.net/users/123 形式。作者名由作者本人决定，同步后自动获取。'),
       el('div', { class: 'field' }, el('label', {}, '用户 ID / 链接'), id),
-      el('div', { class: 'field' }, el('label', {}, '作者名'), name),
       el('div', { class: 'field' }, el('label', {}, '优先级（0–10）'), priority)),
     el('div', { class: 'dlg-foot' },
       el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
@@ -209,7 +208,6 @@ function addAuthorModal() {
         try {
           await api.send('api/admin/authors', 'POST', {
             userId: parsed,
-            name: name.value || null,
             priority: Math.max(0, Math.min(10, Number(priority.value) || 0)),
             enabled: true,
           });

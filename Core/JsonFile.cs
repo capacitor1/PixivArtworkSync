@@ -11,15 +11,23 @@ namespace PixivArtworkSync.Core;
 /// </summary>
 public static class JsonFile
 {
-    /// <summary>PAS 自身文件（Settings/SyncDatabase/SyncState 等）使用的宽松选项。</summary>
-    public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
+    /// <summary>PAS 自身文件的读取选项（宽松解析，容忍注释与尾逗号）。</summary>
+    public static readonly JsonSerializerOptions ReadOptions = new(JsonSerializerDefaults.Web)
     {
-        WriteIndented = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         PropertyNameCaseInsensitive = true,
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true,
+    };
+
+    /// <summary>
+    /// PAS 自身文件（Settings/SyncDatabase/SyncState/Authors/updates）的写入选项。
+    /// 使用单行紧凑格式以节约空间；这些文件不参与哈希比对。
+    /// </summary>
+    public static readonly JsonSerializerOptions Options = new(ReadOptions)
+    {
+        WriteIndented = false,
     };
 
     /// <summary>设置文件用：保留 null 字段，方便用户手动填写。</summary>
@@ -72,7 +80,7 @@ public static class JsonFile
             if (!File.Exists(path)) return default;
             var text = File.ReadAllText(path, Encoding.UTF8);
             if (string.IsNullOrWhiteSpace(text)) return default;
-            return JsonSerializer.Deserialize<T>(text, Options);
+            return JsonSerializer.Deserialize<T>(text, ReadOptions);
         }
         finally
         {
@@ -91,7 +99,7 @@ public static class JsonFile
             if (!File.Exists(path)) return false;
             var text = File.ReadAllText(path, Encoding.UTF8);
             if (string.IsNullOrWhiteSpace(text)) return false;
-            value = JsonSerializer.Deserialize<T>(text, Options);
+            value = JsonSerializer.Deserialize<T>(text, ReadOptions);
             return value is not null;
         }
         catch (Exception ex)
@@ -157,3 +165,4 @@ public static class JsonFile
         }
     }
 }
+

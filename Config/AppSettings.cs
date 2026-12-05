@@ -40,7 +40,7 @@ public sealed class AppSettings
 
     /// <summary>精确统计流量保留小时数（写入 SyncDatabase，供折线图长期展示）。</summary>
     [JsonPropertyName("trafficHistoryHours")]
-    public int TrafficHistoryHours { get; set; } = 24 * 14;
+    public int TrafficHistoryHours { get; set; } = 72;
 
     [JsonPropertyName("illust")]
     public IllustPolicy Illust { get; set; } = new();
@@ -67,7 +67,7 @@ public sealed class AppSettings
         if (Init429Delay <= 0) Init429Delay = 30_000;
         if (Profile404Threshold <= 0) Profile404Threshold = 3;
         FailureRetryMs = Math.Clamp(FailureRetryMs, 60_000, 24 * 3600 * 1000);
-        if (TrafficHistoryHours < 2) TrafficHistoryHours = 24 * 14;
+        if (TrafficHistoryHours < 72) TrafficHistoryHours = 72;
 
         Illust.Normalize();
         Novel.Normalize();
@@ -222,3 +222,4 @@ public sealed class LoggingPolicy
     [JsonPropertyName("retainDays")]
     public int RetainDays { get; set; } = 30;
 }
+

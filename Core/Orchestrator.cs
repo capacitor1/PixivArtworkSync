@@ -360,7 +360,8 @@ public sealed class Orchestrator
 
     private void TrimTraffic(SyncDatabase db)
     {
-        var minutesKeep = Math.Clamp(_settings.Current.TrafficHistoryHours * 60, 120, 24 * 60);
+        // 分钟桶需要覆盖速度图的 72 小时回溯窗口。
+        const int minutesKeep = 72 * 60;
         if (db.Traffic.Minutes.Count > minutesKeep)
             db.Traffic.Minutes.RemoveRange(0, db.Traffic.Minutes.Count - minutesKeep);
 

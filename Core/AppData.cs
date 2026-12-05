@@ -185,6 +185,14 @@ public sealed class AppData
         return true;
     }
 
+    /// <summary>
+    /// 修改作者的管理属性（优先级/启用/小说开关/备注）。
+    /// <para>
+    /// 注意：<see cref="AuthorEntry.Name"/> 不在此处修改。作者名只由作者本人决定，
+    /// 唯一写入点是同步流程（从 profile 读取）。这样避免了“管理员自定名”与
+    /// “作者真实改名”无法区分的冲突。
+    /// </para>
+    /// </summary>
     public bool UpdateAuthor(uint userId, Action<AuthorEntry> mutate)
     {
         AuthorEntry? updated;
@@ -203,12 +211,30 @@ public sealed class AppData
         {
             if (_db.Authors.TryGetValue(userId, out var state))
             {
-                state.Name = updated.Name ?? state.Name;
                 state.Priority = updated.Priority;
             }
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 由同步流程调用：用作者 profile 中的真实名字覆盖本地记录。
+    /// 这是作者名唯一的写入路径。
+    /// </summary>
+    public void SetAuthorName(uint userId, string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        lock (_gate)
+        {
+            var entry = _authors.FirstOrDefault(a => a.UserId == userId);
+            if (entry is null) return;
+            if (entry.Name == name) return;
+
+            entry.Name = name;
+            PersistAuthorsLocked();
+        }
     }
 
     // ---------------------------------------------------------------- sync state
@@ -549,6 +575,11 @@ public sealed class AppData
                 Novel = CloneLane(state.Novel),
                 IgnoredIllusts = [.. state.IgnoredIllusts],
                 NovelHashes = new Dictionary<string, string>(state.NovelHashes),
+                History = [.. state.History.Select(h => new TaskRecord
+                {
+                    AtMs = h.AtMs,
+                    Lanes = [.. h.Lanes],
+                })],
             };
         }
 

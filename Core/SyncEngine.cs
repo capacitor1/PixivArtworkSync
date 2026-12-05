@@ -132,7 +132,8 @@ public sealed class SyncEngine
 
         if (author.Name != name)
         {
-            _data.UpdateAuthor(author.UserId, a => a.Name = name);
+            // 作者名唯一写入点：只接受来自 profile 的真实名字。
+            _data.SetAuthorName(author.UserId, name);
             author.Name = name;
         }
 
@@ -236,6 +237,7 @@ public sealed class SyncEngine
                 state.IgnoredIllusts = [.. ignored];
             }
             _scheduler.RecordIllustRun(state, result.NewIllusts, works.Count, knownDownloaded, author.Priority);
+            _scheduler.AppendHistory(state, Scheduler.Now, Constants.LaneIllust);
         }
 
         PersistIndexes();
@@ -430,6 +432,7 @@ public sealed class SyncEngine
         {
             _scheduler.RecordNovelRun(state, result.NewNovels, result.ChangedNovels, novelIds.Count, downloaded,
                 author.Priority);
+            _scheduler.AppendHistory(state, Scheduler.Now, Constants.LaneNovel);
         }
 
         PersistIndexes();

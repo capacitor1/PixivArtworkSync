@@ -48,7 +48,7 @@
 
   <section class="card" style="margin-bottom:16px">
     <div class="card-head">
-      <span class="card-title">下载速度 · 最近 24 小时</span>
+      <span class="card-title">下载速度 · 最近 72 小时</span>
       <span class="card-sub" id="chart-hint">每小时平均字节速度</span>
     </div>
     <div class="chart-wrap auto"><canvas id="chart-speed"></canvas></div>
@@ -83,7 +83,7 @@
 
   <section class="card" style="margin-bottom:16px">
     <div class="card-head">
-      <span class="card-title">未来 14 天智能计划</span>
+      <span class="card-title">智能计划 · 前后各 14 天</span>
       <span class="card-sub" id="plan-count"></span>
     </div>
 
@@ -101,6 +101,7 @@
       <div class="chart-legend" style="margin:0;padding-left:0">
         <span><i style="background:var(--accent)"></i>图片同步</span>
         <span><i style="background:var(--ok)"></i>小说同步</span>
+        <span><i style="background:color-mix(in srgb, var(--accent) 50%, var(--ok) 50%)"></i>两者同时</span>
         <span><i class="vline" style="background:color-mix(in srgb, var(--err) 60%, transparent)"></i>今天</span>
       </div>
       <div class="spacer" style="flex:1"></div>
@@ -117,7 +118,7 @@
 </div>
 
 <script type="module">
-import { fmt, el, renderTopbar } from './assets/app.js';
+import { api, fmt, el, renderTopbar } from './assets/app.js';
 import { getSharedSocket, Cmd } from './assets/live.js';
 
 renderTopbar('home');
@@ -288,20 +289,26 @@ function bindPager() {
   });
 }
 
-// 泳道由服务端分页提供（每页上限 100 条）。
+// 泳道由服务端分页提供；时间轴覆盖“过去 14 天 + 未来 14 天”。
+const PLAN_PAST_DAYS = 14;
+const PLAN_FUTURE_DAYS = 14;
+
 function renderPlan() {
   const labelsBox = $('plan-labels');
   const axis = $('plan-axis');
   const box = $('plan');
   const now = Date.now();
-  const HORIZON = 14 * 86400000;
+
+  const SPAN = (PLAN_PAST_DAYS + PLAN_FUTURE_DAYS) * 86400000;
+  const origin = now - PLAN_PAST_DAYS * 86400000;
+  const pctOf = t => ((t - origin) / SPAN) * 100;
 
   const tracksEl = $('plan-tracks');
   const keepScrollLeft = tracksEl.scrollLeft;
   const totalHits = planLanes.reduce((n, l) => n + l.hits.length, 0);
   $('plan-count').textContent = planTotalPages > 1
     ? `${planTotalLanes} 位作者 · 第 ${planPage}/${planTotalPages} 页`
-    : `${planLanes.length} 位作者 · ${totalHits} 次同步`;
+    : `${planLanes.length} 位作者 · ${totalHits} 个任务点`;
   updatePager();
 
   labelsBox.textContent = '';
@@ -310,7 +317,7 @@ function renderPlan() {
 
   if (!planLanes.length) {
     labelsBox.append(el('div', { class: 'empty', style: 'padding:18px 0' }, '暂无'));
-    box.append(el('div', { class: 'empty' }, '未来 14 天没有排期'));
+    box.append(el('div', { class: 'empty' }, '没有排期'));
     $('plan-viewport').style.display = 'none';
     return;
   }
@@ -321,19 +328,19 @@ function renderPlan() {
     style: 'height:26px;display:flex;align-items:center;border-bottom:1px solid var(--line);flex:0 0 auto',
   }, el('span', { class: 'small muted' }, '作者')));
 
-  for (let d = 0; d <= 14; d += 2) {
-    const t = now + d * 86400000;
+  // 时间刻度：覆盖前后各 14 天
+  for (let d = 0; d <= PLAN_PAST_DAYS + PLAN_FUTURE_DAYS; d += 2) {
+    const t = origin + d * 86400000;
     const date = new Date(t);
+    const isToday = Math.abs(t - now) < 86400000 && d === PLAN_PAST_DAYS;
     axis.append(el('span', {
-      class: d === 0 ? 'today' : '',
-      style: `left:${(d / 14) * 100}%`,
-    }, d === 0 ? '今天' : `${date.getMonth() + 1}/${date.getDate()}`));
+      class: isToday ? 'today' : '',
+      style: `left:${(d / (PLAN_PAST_DAYS + PLAN_FUTURE_DAYS)) * 100}%`,
+    }, d === PLAN_PAST_DAYS ? '今天' : `${date.getMonth() + 1}/${date.getDate()}`));
   }
 
   // 泳道已由服务端分页；这里直接渲染当前页。
-  const pageLanes = planLanes;
-
-  for (const lane of pageLanes) {
+  for (const lane of planLanes) {
     const dotColor = `hsl(${Math.round(lane.priority / 10 * 150)}, 65%, 42%)`;
 
     labelsBox.append(el('div', {
@@ -347,42 +354,41 @@ function renderPlan() {
       el('span', { class: 'iv' }, `P${lane.priority}`)));
 
     const track = el('div', { class: 'plan-track' });
-    track.append(el('div', { class: 'plan-today', style: 'left:0' }));
+    const todayPct = pctOf(now);
+    track.append(el('div', { class: 'plan-today', style: `left:${todayPct}%` }));
 
-    const hits = lane.hits.slice().sort((a, b) => a.atMs - b.atMs);
-
-    // 相邻到期点聚成“同步批次”，让图片/小说上下分置，避免完全重叠。
-    const batches = [];
-    for (const h of hits) {
-      const last = batches[batches.length - 1];
-      // 使用相邻间隔的一半作为聚类阈值（服务端已给出 interval）。
-      const gapMs = Math.min(6 * 3600000, Math.max(2 * 3600000,
-        Math.min(lane.illustIntervalMs, lane.novelIntervalMs || lane.illustIntervalMs) * 0.08));
-      if (last && h.atMs - last.atMs <= gapMs) last.items.push(h);
-      else batches.push({ atMs: h.atMs, items: [h] });
-    }
-
-    for (const batch of batches) {
-      const startPct = ((batch.atMs - now) / HORIZON) * 100;
-      if (startPct > 100) break;
-
-      const count = batch.items.length;
-      for (let i = 0; i < count; i++) {
-        const h = batch.items[i];
-        const isNovel = h.lane === 'novel';
-
-        // 服务端给出起止时间：前端只做百分比换算与绘制。
-        const spanMs = Math.max(1, h.endMs - h.atMs);
-        const widthPct = (spanMs / HORIZON) * 100;
-        const leftPct = Math.max(0, startPct);
-
-        track.append(el('div', {
-          class: 'plan-bar' + (isNovel ? ' novel' : '') + (h.atMs < now ? ' past' : ''),
-          style: `left:${leftPct}%;width:${widthPct}%;top:${count > 1 ? 50 + (i === 0 ? -24 : 24) : 50}%`,
-          title: `${fmt.dateTime(h.atMs)} · ${isNovel ? '小说' : '图片'} · 约 ${fmt.duration(h.durationMs)}`,
-        }));
+    // 描点：同一时刻的图片与小说合并成一个点。
+    const merged = new Map();
+    for (const h of lane.hits) {
+      // 1 分钟粒度合并，避免两条通道差几毫秒被画成两个点。
+      const key = Math.round(h.atMs / 60000) + ':' + (h.past ? 'p' : 'f');
+      let entry = merged.get(key);
+      if (!entry) {
+        entry = { atMs: h.atMs, past: !!h.past, illust: false, novel: false };
+        merged.set(key, entry);
       }
+      if (h.lane === 'novel') entry.novel = true;
+      else entry.illust = true;
     }
+
+    for (const point of merged.values()) {
+      const left = pctOf(point.atMs);
+      if (left < -1 || left > 101) continue;
+
+      // 合成色：只有图片=蓝，只有小说=绿，两者同时=青紫（混色）。
+      let cls = 'plan-dot';
+      if (point.illust && point.novel) cls += ' mixed';
+      else if (point.novel) cls += ' novel';
+      if (point.past) cls += ' past';
+
+      const lanes = [point.illust ? '图片' : null, point.novel ? '小说' : null].filter(Boolean).join(' + ');
+      track.append(el('div', {
+        class: cls,
+        style: `left:${left}%`,
+        title: `${fmt.dateTime(point.atMs)} · ${lanes}${point.past ? ' · 已执行' : ''}`,
+      }));
+    }
+
     box.append(track);
   }
 
@@ -395,9 +401,73 @@ function renderPlan() {
   tracks.scrollLeft = keepScrollLeft;
 }
 
-/** 点击作者名在管理页定位（新标签打开）。 */
-function selectLane(userId) {
-  window.open(`admin?author=${userId}`, '_blank');
+/**
+ * 点击作者名打开作者资料浮窗。
+ *
+ * 不跳转 admin 页面：公网访问者不是管理员，跳转到管理页语义错误。
+ * 这里只请求公开的作者主页接口，浮窗只展示元数据。
+ */
+async function selectLane(userId) {
+  let profile = null;
+  let error = null;
+
+  try {
+    profile = await api.get(`api/authors/${userId}`);
+  } catch (err) {
+    error = err.status === 404 ? '该作者没有已保存的资料（尚未成功同步过）' : `加载失败：${err.message}`;
+  }
+
+  const dlg = el('dialog', { class: 'author-dlg' });
+
+  if (!profile) {
+    dlg.append(
+      el('div', { class: 'dlg-body' },
+        el('h3', {}, '作者资料'),
+        el('p', { class: 'small muted', style: 'margin:8px 0 0' }, error || '暂无数据')),
+      el('div', { class: 'dlg-foot' },
+        el('button', { class: 'btn', onclick: () => dlg.close() }, '关闭')));
+    document.body.append(dlg);
+    dlg.addEventListener('close', () => dlg.remove());
+    dlg.showModal();
+    return;
+  }
+
+  const hasBg = !!profile.backgroundUrl;
+
+  dlg.append(
+    el('div', {
+      class: 'author-hero',
+      style: hasBg ? `background-image:url('${profile.backgroundUrl}')` : '',
+    },
+      el('div', { class: 'author-hero-mask' })),
+    el('div', { class: 'author-head' },
+      el('div', { class: 'author-avatar' },
+        profile.avatarUrl
+          ? el('img', { src: profile.avatarUrl, alt: '' })
+          : el('span', {}, (profile.name || '?').slice(0, 1))),
+      el('div', { class: 'author-title' },
+        el('h3', {}, profile.name || `作者 ${profile.userId}`),
+        el('div', { class: 'small muted' },
+          profile.account ? `@${profile.account}` : `#${profile.userId}`,
+          profile.isPremium ? el('span', { class: 'badge chg', style: 'margin-left:8px' }, 'Premium') : null))),
+    el('div', { class: 'dlg-body', style: 'padding-top:0' },
+      profile.comment
+        ? el('p', { class: 'author-comment' }, profile.comment)
+        : null,
+      el('div', { class: 'author-stats' },
+        el('div', {}, el('b', {}, fmt.num(profile.illustCount)), el('span', {}, '图片')),
+        el('div', {}, el('b', {}, fmt.num(profile.mangaCount)), el('span', {}, '漫画')),
+        el('div', {}, el('b', {}, fmt.num(profile.novelCount)), el('span', {}, '小说'))),
+      profile.twitter
+        ? el('div', { class: 'small muted', style: 'margin-top:12px' }, `Twitter：${profile.twitter}`)
+        : null,
+      el('div', { class: 'small muted', style: 'margin-top:6px' }, `用户 ID：${profile.userId}`)),
+    el('div', { class: 'dlg-foot' },
+      el('button', { class: 'btn', onclick: () => dlg.close() }, '关闭')));
+
+  document.body.append(dlg);
+  dlg.addEventListener('close', () => dlg.remove());
+  dlg.showModal();
 }
 
 /** 鼠标滚轮在计划表上横向平移（无滚动条、无感滚动）。 */
@@ -428,9 +498,9 @@ function bindPlanScroll() {
 const speedState = {
   raw: [],
   now: Date.now(),
-  windowMin: 24 * 60,
+  windowMin: 72 * 60,
   minWindow: 10,
-  maxWindow: 24 * 60,
+  maxWindow: 72 * 60,
   offsetMin: 0,
   pointerX: null,
   geometry: null,
@@ -445,7 +515,7 @@ function applyTraffic(t) {
   lastTraffic = t;
 
   const now = t.nowMs;
-  const MINUTES = 24 * 60;
+  const MINUTES = 72 * 60;
   const minuteStartNow = Math.floor(now / 60000) * 60000;
 
   const byStart = new Map();
@@ -812,8 +882,8 @@ function updateSpeedHint() {
   const windowMin = speedState.windowMin;
   const offsetMin = speedState.offsetMin;
 
-  if (windowMin >= 1440 && offsetMin === 0) {
-    hint.textContent = '最近 24 小时 · 滚轮缩放 · 拖拽平移';
+  if (windowMin >= 72 * 60 && offsetMin === 0) {
+    hint.textContent = '最近 72 小时 · 滚轮缩放 · 拖拽平移';
     return;
   }
 
@@ -843,4 +913,7 @@ window.addEventListener('resize', () => { renderSpeedChart(); renderPlan(); });
 </script>
 </body>
 </html>
+
+
+
 

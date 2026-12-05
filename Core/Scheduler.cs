@@ -12,7 +12,8 @@ public sealed record PlanLane(
     double NovelIntervalMs,
     List<PlanHit> Hits);
 
-public sealed record PlanHit(long AtMs, string Lane, double EstimateWorks, long EndMs);
+/// <summary>计划图上的一个任务点。Lane 为 illust/novel；Past=true 表示真实发生过。</summary>
+public sealed record PlanHit(long AtMs, string Lane, bool Past);
 /// <summary>
 /// 智能调度核心。
 ///
@@ -250,11 +251,20 @@ public sealed class Scheduler
         lane.NextDueAtMs = Now + (long)lane.IntervalMs;
     }
 
-    /// <summary>未来若干天的计划时间轴（每作者一条泳道，图片/小说合并）。</summary>
-    public List<PlanLane> BuildPlanLanes(IEnumerable<(AuthorEntry Author, AuthorSyncState State)> authors, int days = 14)
+    /// <summary>
+    /// 计划时间轴（每作者一条泳道）。
+    ///
+    /// 改为“描点”而非“估算长度”：
+    ///   - 未来 14 天：按 nextDueAtMs 与实际间隔推算出的任务触发点；
+    ///   - 过去 14 天：来自 SyncDatabase 里真实发生过的任务记录。
+    /// 图片与小说各自是一个点，由前端按颜色区分；同一时刻两者都有则合成一个点。
+    /// </summary>
+    public List<PlanLane> BuildPlanLanes(IEnumerable<(AuthorEntry Author, AuthorSyncState State)> authors,
+        int futureDays = 14, int pastDays = 14)
     {
         var now = Now;
-        var horizon = now + days * 86_400_000L;
+        var horizon = now + futureDays * 86_400_000L;
+        var historyFrom = now - pastDays * 86_400_000L;
         var lanes = new List<PlanLane>();
 
         foreach (var (author, state) in authors)
@@ -262,9 +272,21 @@ public sealed class Scheduler
             if (!author.Enabled) continue;
 
             var hits = new List<PlanHit>();
-            CollectHits(hits, state.Illust, Constants.LaneIllust, now, horizon);
+
+            // 过去：真实执行过的任务
+            foreach (var record in state.History)
+            {
+                if (record.AtMs < historyFrom || record.AtMs > now) continue;
+                foreach (var lane in record.Lanes)
+                    hits.Add(new PlanHit(record.AtMs, lane, true));
+            }
+
+            // 未来：推算的任务点
+            CollectFutureHits(hits, state.Illust, Constants.LaneIllust, now, horizon);
             if (_settings.Current.Novel.Enabled && author.NovelsEnabled != false)
-                CollectHits(hits, state.Novel, Constants.LaneNovel, now, horizon);
+                CollectFutureHits(hits, state.Novel, Constants.LaneNovel, now, horizon);
+
+            hits.Sort((a, b) => a.AtMs.CompareTo(b.AtMs));
 
             lanes.Add(new PlanLane(
                 author.UserId,
@@ -278,16 +300,12 @@ public sealed class Scheduler
         return [.. lanes.OrderByDescending(l => l.Priority).ThenBy(l => l.Name, StringComparer.CurrentCulture)];
     }
 
-    private static void CollectHits(List<PlanHit> hits, LaneState lane, string laneName, long now, long horizon)
+    private static void CollectFutureHits(List<PlanHit> hits, LaneState lane, string laneName, long now, long horizon)
     {
         if (lane.IntervalMs <= 0) return;
 
         var interval = (long)lane.IntervalMs;
         if (interval <= 0) return;
-
-        // 估算在第 1 轮还没样本时给保守的 1 件；其余用历史平均。
-        var estimate = PlanEstimator.EstimateWorks(lane);
-        var span = PlanEstimator.ClampSpan(PlanEstimator.DurationMs(laneName, estimate));
 
         var next = lane.NextDueAtMs > 0 ? lane.NextDueAtMs : now + interval;
         if (next < now) next = now;
@@ -295,10 +313,32 @@ public sealed class Scheduler
         var guard = 0;
         while (next <= horizon && guard++ < 1000)
         {
-            hits.Add(new PlanHit(next, laneName, Math.Round(estimate, 2), next + span));
+            hits.Add(new PlanHit(next, laneName, false));
             next += interval;
         }
-
-        hits.Sort((a, b) => a.AtMs.CompareTo(b.AtMs));
     }
+
+    /// <summary>
+    /// 记录一次真实发生的任务（用于计划图历史与 404/失败统计）。
+    /// 每个通道保留最近 <see cref="MaxHistoryEntries"/> 条。
+    /// </summary>
+    public void AppendHistory(AuthorSyncState state, long atMs, string lane)
+    {
+        var last = state.History.Count > 0 ? state.History[^1] : null;
+
+        // 同一时刻两条通道，合并为一条记录。
+        if (last is not null && Math.Abs(last.AtMs - atMs) < 60_000)
+        {
+            if (!last.Lanes.Contains(lane)) last.Lanes.Add(lane);
+            return;
+        }
+
+        state.History.Add(new TaskRecord { AtMs = atMs, Lanes = [lane] });
+
+        if (state.History.Count > MaxHistoryEntries)
+            state.History.RemoveRange(0, state.History.Count - MaxHistoryEntries);
+    }
+
+    /// <summary>每人保留的历史任务条数（约 30 天量级，足够覆盖计划图的 14 天回溯）。</summary>
+    public const int MaxHistoryEntries = 400;
 }

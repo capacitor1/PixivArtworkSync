@@ -48,7 +48,7 @@ public sealed class SettingsService
         try
         {
             var text = File.ReadAllText(SettingsPath);
-            var parsed = JsonSerializer.Deserialize<AppSettings>(text, JsonFile.Options);
+            var parsed = JsonSerializer.Deserialize<AppSettings>(text, JsonFile.ReadOptions);
             if (parsed is null) return new AppSettings().Normalize();
             return parsed.Normalize();
         }
@@ -69,3 +69,4 @@ public sealed class SettingsService
         }
     }
 }
+

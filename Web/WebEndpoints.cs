@@ -64,6 +64,18 @@ public static class WebEndpoints
                 novel, ugoira));
         });
 
+        // 作者主页（公开接口）：从本地已保存的 profile.json / list.json 读取，
+        // 不含优先级、备注等管理字段，也不暴露任何管理入口。
+        api.MapGet("/authors/{userId}", (string userId, AppData data) =>
+        {
+            if (!uint.TryParse(userId, out var uid)) return Results.BadRequest(new { error = "invalid_id" });
+
+            var profile = ReadAuthorProfile(data, uid, basePath);
+            if (profile is null) return Results.NotFound(new { error = "not_found" });
+
+            return Results.Ok(profile);
+        });
+
         // 本地原图。使用查询参数避免 %2F 被路由解码导致的越界问题。
         api.MapGet("/media", (string? p, AppData data) =>
         {
@@ -150,10 +162,11 @@ public static class WebEndpoints
             if (req.UserId <= 0 || req.UserId > uint.MaxValue) return Results.BadRequest(new { error = "invalid_id" });
             var userId = (uint)req.UserId;
 
+            // 作者名只由作者本人决定：添加时留空，由同步首次拉取 profile 时填入。
             var entry = new AuthorEntry
             {
                 UserId = userId,
-                Name = req.Name,
+                Name = null,
                 Priority = Math.Clamp(req.Priority, 0, 10),
                 Enabled = req.Enabled,
                 NovelsEnabled = req.NovelsEnabled,
@@ -164,7 +177,6 @@ public static class WebEndpoints
             if (!data.AddAuthor(entry)) return Results.Conflict(new { error = "exists" });
 
             var state = data.GetOrCreateSyncState(userId);
-            state.Name = req.Name;
             state.Priority = entry.Priority;
             scheduler.EnsureInitialized(state, entry.Priority);
             data.PersistAll();
@@ -177,9 +189,9 @@ public static class WebEndpoints
             if (!uint.TryParse(userId, out var uid)) return Results.BadRequest(new { error = "invalid_id" });
             if (data.GetAuthor(uid) is null) return Results.NotFound(new { error = "not_found" });
 
+            // 不接受外部改名：Name 字段只能由同步流程从 profile 写入。
             data.UpdateAuthor(uid, a =>
             {
-                if (req.Name is not null) a.Name = req.Name;
                 if (req.Priority is not null) a.Priority = Math.Clamp(req.Priority.Value, 0, 10);
                 if (req.Enabled is not null) a.Enabled = req.Enabled.Value;
                 if (req.NovelsEnabled is not null) a.NovelsEnabled = req.NovelsEnabled;
@@ -189,7 +201,6 @@ public static class WebEndpoints
             var updated = data.GetAuthor(uid)!;
             var state = data.GetOrCreateSyncState(uid);
             state.Priority = updated.Priority;
-            state.Name = updated.Name ?? state.Name;
             scheduler.Recompute(state, updated.Priority);
             data.PersistAll();
 
@@ -399,6 +410,132 @@ public static class WebEndpoints
     }
 
     /// <summary>读取小说正文。优先 {id}.txt；缺失时从原始 JSON 的 content 回退。</summary>
+    private static string? Str(System.Text.Json.Nodes.JsonNode? node)
+    {
+        if (node is null) return null;
+        try { return node.GetValue<string>(); }
+        catch { return null; }
+    }
+
+    private static bool Bool(System.Text.Json.Nodes.JsonNode? node)
+    {
+        if (node is null) return false;
+        try { return node.GetValue<bool>(); }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 读取作者主页信息。优先读取作品目录下的 profile.json（Pixiv 原装数据），
+    /// 缺失时用 Authors.json 里的名字兜底。
+    /// </summary>
+    private static AuthorProfileDto? ReadAuthorProfile(AppData data, uint userId, string basePath)
+    {
+        var entry = data.GetAuthor(userId);
+
+        var root = data.SaveBasePath;
+        string? folder = null;
+
+        // 优先用 Authors.json 中的作者名推导目录名（{name} [{id}]），命中即用。
+        if (!string.IsNullOrWhiteSpace(entry?.Name))
+        {
+            var expected = Path.Combine(root, FileNameHelper.AuthorFolderName(entry.Name, userId));
+            if (Directory.Exists(expected)) folder = expected;
+        }
+
+        System.Text.Json.Nodes.JsonNode? body = null;
+
+        if (folder is not null)
+        {
+            var profilePath = Path.Combine(folder, "profile.json");
+            if (File.Exists(profilePath))
+            {
+                try
+                {
+                    body = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(profilePath))?["body"];
+                }
+                catch
+                {
+                    body = null;
+                }
+            }
+        }
+        else if (Directory.Exists(root))
+        {
+            // 兜底：目录名可能因作者改名而与 Authors.json 不一致，扫描所有以 [id] 结尾的目录，
+            // 取 profile.json 中 userId 完全匹配的那个。
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                if (!dir.EndsWith($"[{userId}]", StringComparison.Ordinal)) continue;
+
+                var candidate = Path.Combine(dir, "profile.json");
+                if (!File.Exists(candidate)) continue;
+
+                try
+                {
+                    var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(candidate))?["body"];
+                    if (Str(node?["userId"]) == userId.ToString())
+                    {
+                        folder = dir;
+                        body = node;
+                        break;
+                    }
+                }
+                catch
+                {
+                    // 跳过损坏文件
+                }            }
+        }
+
+        if (body is null && entry is null) return null;
+
+        var name = Str(body?["name"]) ?? entry?.Name ?? userId.ToString();
+
+        int illustCount = 0, mangaCount = 0, novelCount = 0;
+        if (folder is not null)
+        {
+            var listPath = Path.Combine(folder, "list.json");
+            if (File.Exists(listPath))
+            {
+                try
+                {
+                    var listBody = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(listPath))?["body"];
+                    illustCount = (listBody?["illusts"] as System.Text.Json.Nodes.JsonObject)?.Count ?? 0;
+                    mangaCount = (listBody?["manga"] as System.Text.Json.Nodes.JsonObject)?.Count ?? 0;
+                    novelCount = (listBody?["novels"] as System.Text.Json.Nodes.JsonObject)?.Count ?? 0;
+                }
+                catch
+                {
+                    // 统计失败不影响主页展示
+                }
+            }
+        }
+
+        // 头像与背景图在同步时已落盘为 avatar.png / bg.png，优先用本地文件。
+        var avatarLocal = folder is not null && File.Exists(Path.Combine(folder, "avatar.png"))
+            ? MediaUrl(Path.GetRelativePath(root, Path.Combine(folder, "avatar.png")).Replace('\\', '/'), basePath)
+            : null;
+
+        var bgLocal = folder is not null && File.Exists(Path.Combine(folder, "bg.png"))
+            ? MediaUrl(Path.GetRelativePath(root, Path.Combine(folder, "bg.png")).Replace('\\', '/'), basePath)
+            : null;
+
+        return new AuthorProfileDto(
+            userId,
+            name,
+            Str(body?["account"]),
+            Str(body?["comment"]),
+            Str(body?["webpage"]),
+            Str(body?["twitter"]),
+            Str(body?["region"]),
+            illustCount,
+            mangaCount,
+            novelCount,
+            avatarLocal,
+            bgLocal,
+            Bool(body?["isPremium"]),
+            Bool(body?["isFollowed"]));
+    }
+
     private static NovelInfoDto? ReadNovelInfo(AppData data, DailyUpdateItem item)
     {
         if (item.JsonPath is null) return null;
@@ -457,7 +594,6 @@ public sealed class LoginRequest
 public sealed class AuthorUpsertRequest
 {
     public long UserId { get; set; }
-    public string? Name { get; set; }
     public int Priority { get; set; }
     public bool Enabled { get; set; } = true;
     public bool? NovelsEnabled { get; set; }
@@ -466,12 +602,13 @@ public sealed class AuthorUpsertRequest
 
 public sealed class AuthorPatchRequest
 {
-    public string? Name { get; set; }
     public int? Priority { get; set; }
     public bool? Enabled { get; set; }
     public bool? NovelsEnabled { get; set; }
     public string? Note { get; set; }
 }
+
+
 
 
 

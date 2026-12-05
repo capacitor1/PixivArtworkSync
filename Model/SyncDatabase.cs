@@ -50,6 +50,24 @@ public sealed class AuthorSyncState
     /// <summary>小说内容哈希（id -> 内容 sha256），用于检测旧小说被改动。</summary>
     [JsonPropertyName("novelHashes")]
     public Dictionary<string, string> NovelHashes { get; set; } = [];
+
+    /// <summary>
+    /// 真实发生过的同步任务（用于计划图回溯，最多保留 <c>Scheduler.MaxHistoryEntries</c> 条）。
+    /// 每条的 AtMs 是任务开始时间；同一时刻的图片/小说会合并到一条记录。
+    /// </summary>
+    [JsonPropertyName("history")]
+    public List<TaskRecord> History { get; set; } = [];
+}
+
+/// <summary>一条真实执行过的任务记录。</summary>
+public sealed class TaskRecord
+{
+    [JsonPropertyName("t")]
+    public long AtMs { get; set; }
+
+    /// <summary>本次涉及的通道：illust / novel。</summary>
+    [JsonPropertyName("l")]
+    public List<string> Lanes { get; set; } = [];
 }
 
 /// <summary>一条同步通道（图片 / 小说）的调度状态。</summary>

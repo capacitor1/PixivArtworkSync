@@ -11,6 +11,11 @@
     <ApplicationIcon>favicon.ico</ApplicationIcon>
     <InvariantGlobalization>false</InvariantGlobalization>
 
+    <!-- 版本号：发版时同步更新 -->
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+
     <!-- 不需要预压缩的静态资源副本，保持发布目录干净 -->
     <CompressionEnabled>false</CompressionEnabled>
     <!-- 不使用 MSBuild 静态资源清单：前端由 UseStaticFiles 直接从 wwwroot 提供 -->

@@ -29,7 +29,7 @@ public static class LivePayloads
             : lanes.Skip((pageNo - 1) * size).Take(size);
         var pageLanes = slice
             .Select(l => new PlanLaneDto(l.UserId, l.Name, l.Priority, l.IllustIntervalMs, l.NovelIntervalMs,
-                l.Hits.Select(h => new PlanHitDto(h.AtMs, h.Lane, h.EndMs, h.EndMs - h.AtMs)).ToList()))
+                l.Hits.Select(h => new PlanHitDto(h.AtMs, h.Lane, h.Past)).ToList()))
             .ToList();
 
         var snap = stats.Snapshot();
@@ -67,3 +67,4 @@ public static class LivePayloads
             .Select(s => new DaySummaryDto(s.Date, s.Count, s.Illusts, s.Novels, s.Bytes))];
     }
 }
+

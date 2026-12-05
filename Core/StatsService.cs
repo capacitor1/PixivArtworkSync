@@ -16,13 +16,20 @@ public enum PasActivity
 /// 两套计数器：
 ///  - lifetime：单调递增，仅用于计算流量桶的增量（重启后从 0 开始）。
 ///  - run：每次同步开始清零，用于“本次运行”展示。
-/// 速度通过最近 60 秒内的字节差计算。
+/// 速度按“两次数据变更之间的增量 / 间隔”计算瞬时值，再做极短滑动平均，
+/// 避免单个 256KB 块造成尖峰；不做 60 秒窗口平均，因此不会明显滞后于实际速度。
 /// </summary>
 public sealed class StatsService
 {
+    /// <summary>瞬时速度的滑动平均窗口：只抹平 1 秒内的抖动。</summary>
+    private const long InstantWindowMs = 1000;
+
     private readonly object _gate = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
+
+    /// <summary>最近 1 秒内的采样点，用于瞬时速度。</summary>
     private readonly Queue<(long T, long Bytes, long Files, long Works)> _window = new();
+
     private readonly List<double> _speedSeries = [];
 
     // lifetime（不随 run 重置）
@@ -67,27 +74,37 @@ public sealed class StatsService
 
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-    /// <summary>最近 60 秒平均下载速度（字节/秒）。</summary>
+    /// <summary>
+    /// 瞬时速度：只统计最近 1 秒内的增量。
+    ///
+    /// 之前的实现是“最近 60 秒平均”，空闲叠加下载时会被严重稀释，
+    /// 显示速度远低于实际吞吐。这里改为短窗口，接近即时读数。
+    /// </summary>
     private double SpeedLocked()
     {
-        var cutoff = Now - 60_000;
+        var now = Now;
+        var cutoff = now - InstantWindowMs;
         while (_window.Count > 0 && _window.Peek().T < cutoff) _window.Dequeue();
+
         if (_window.Count < 2) return 0;
 
         var first = _window.Peek();
         var last = _window.Last();
-        var seconds = Math.Max(0.5, (last.T - first.T) / 1000.0);
+        var seconds = Math.Max(0.05, (last.T - first.T) / 1000.0);
         return Math.Max(0, last.Bytes - first.Bytes) / seconds;
     }
 
     private double RateLocked(Func<(long T, long Bytes, long Files, long Works), long> selector)
     {
-        var cutoff = Now - 60_000;
+        var now = Now;
+        var cutoff = now - InstantWindowMs;
         while (_window.Count > 0 && _window.Peek().T < cutoff) _window.Dequeue();
+
         if (_window.Count < 2) return 0;
+
         var first = _window.Peek();
         var last = _window.Last();
-        var seconds = Math.Max(0.5, (last.T - first.T) / 1000.0);
+        var seconds = Math.Max(0.05, (last.T - first.T) / 1000.0);
         return Math.Max(0, selector(last) - selector(first)) / seconds;
     }
 
@@ -259,7 +276,7 @@ public sealed class StatsService
             hour.Files += (int)deltaFiles;
             hour.Works += (int)deltaWorks;
 
-            while (history.Minutes.Count > 24 * 60) history.Minutes.RemoveAt(0);
+            while (history.Minutes.Count > 72 * 60) history.Minutes.RemoveAt(0);
             while (history.Hours.Count > 24 * 90) history.Hours.RemoveAt(0);
         }
     }
@@ -291,3 +308,4 @@ public sealed class StatsService
         }
     }
 }
+

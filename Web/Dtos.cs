@@ -32,7 +32,7 @@ public sealed record PlanLaneDto(
     double NovelIntervalMs,
     List<PlanHitDto> Hits);
 
-public sealed record PlanHitDto(long AtMs, string Lane, long EndMs, long DurationMs);
+public sealed record PlanHitDto(long AtMs, string Lane, bool Past);
 
 public sealed record TrafficDto(long NowMs, List<TrafficBucketDto> Minutes, List<TrafficBucketDto> Hours);
 
@@ -54,8 +54,7 @@ public sealed record AuthorDto(
 public sealed record LaneDto(
     double IntervalMs,
     double BaseIntervalMs,
-    long NextDueAtMs,
-    long LastRunAtMs,
+    long NextDueAtMs,    long LastRunAtMs,
     long LastActivityAtMs,
     double Activity,
     int StaleCount,
@@ -121,3 +120,23 @@ public sealed record UgoiraInfoDto(
     int TotalMs);
 
 public sealed record UgoiraFrameDto(string File, int DelayMs);
+
+
+/// <summary>作者主页信息（公网可访问，不含管理字段）。</summary>
+public sealed record AuthorProfileDto(
+    uint UserId,
+    string? Name,
+    string? Account,
+    string? Comment,
+    string? Website,
+    string? Twitter,
+    string? Region,
+    int IllustCount,
+    int MangaCount,
+    int NovelCount,
+    string? AvatarUrl,
+    string? BackgroundUrl,
+    bool IsPremium,
+    bool IsFollowed);
+
+

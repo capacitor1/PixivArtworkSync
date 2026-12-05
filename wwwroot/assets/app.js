@@ -86,17 +86,50 @@ export const fmt = {
   },
 };
 
+/**
+ * 轻量提示条。
+ *
+ * 注意：showModal() 打开的 <dialog> 位于浏览器 top layer，任何 z-index 都无法盖过它的遮罩；
+ * 而且 dialog 内部 position:fixed 的定位基准也会变化。
+ * 因此当有对话框打开时，直接把提示条插进该 dialog 的内容区（inline），
+ * 确保用户一定看得见。
+ */
 export function toast(msg) {
-  let node = document.querySelector('.toast');
+  const openDialog = document.querySelector('dialog[open]');
+
+  if (openDialog) {
+    let node = openDialog.querySelector('.inline-toast');
+    if (!node) {
+      node = document.createElement('div');
+      node.className = 'inline-toast';
+      // 优先放在按钮行之前，若没有则追加到末尾。
+      const foot = openDialog.querySelector('.dlg-foot');
+      if (foot) openDialog.insertBefore(node, foot);
+      else openDialog.appendChild(node);
+    }
+
+    node.textContent = msg;
+    node.classList.remove('show');
+    requestAnimationFrame(() => requestAnimationFrame(() => node.classList.add('show')));
+
+    clearTimeout(node._t);
+    node._t = setTimeout(() => node.classList.remove('show'), 2800);
+    return;
+  }
+
+  let node = document.querySelector('body > .toast');
   if (!node) {
     node = document.createElement('div');
     node.className = 'toast';
     document.body.appendChild(node);
   }
+
   node.textContent = msg;
-  requestAnimationFrame(() => node.classList.add('show'));
+  node.classList.remove('show');
+  requestAnimationFrame(() => requestAnimationFrame(() => node.classList.add('show')));
+
   clearTimeout(node._t);
-  node._t = setTimeout(() => node.classList.remove('show'), 2300);
+  node._t = setTimeout(() => node.classList.remove('show'), 2600);
 }
 
 export function el(tag, attrs = {}, ...children) {
