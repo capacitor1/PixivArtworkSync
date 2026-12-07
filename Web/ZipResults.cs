@@ -15,7 +15,7 @@ namespace PixivArtworkSync.Web;
 public static class ZipResults
 {
     public static async Task<IResult> WriteAsync(HttpContext ctx, ZipStreamBuilder builder, long totalLength,
-        string fileName, string fallbackName)
+        string fileName)
     {
         var rangeHeader = ctx.Request.Headers.Range.ToString();
 
@@ -79,7 +79,34 @@ public static class ZipResults
         // 让浏览器能感知下载进度，同时避免被中间层压缩。
         ctx.Response.Headers.CacheControl = "no-store";
 
-        await builder.WriteAsync(ctx.Response.Body, start, end, ctx.RequestAborted);
+        try
+        {
+            await builder.WriteAsync(ctx.Response.Body, start, end, ctx.RequestAborted);
+        }
+        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+        {
+            // 客户端主动断开：多线程下载器在探测 Accept-Ranges / Content-Length 后
+            // 会立刻关闭连接，再开多条连接分段下载。这属于正常流程，不应视为错误。
+        }
+        catch (IOException) when (ctx.RequestAborted.IsCancellationRequested)
+        {
+            // 同上：连接被对端关闭时的写入失败。
+        }
+
+        return Results.Empty;
+    }
+
+    /// <summary>
+    /// 仅返回响应头，不写正文，供下载器的 HEAD 探测使用。
+    /// </summary>
+    public static IResult Head(HttpContext ctx, long totalLength, string fileName)
+    {
+        ctx.Response.StatusCode = StatusCodes.Status200OK;
+        ctx.Response.ContentType = "application/zip";
+        ctx.Response.ContentLength = totalLength;
+        ctx.Response.Headers.ContentDisposition = BuildContentDisposition(fileName);
+        ctx.Response.Headers.AcceptRanges = "bytes";
+        ctx.Response.Headers.CacheControl = "no-store";
         return Results.Empty;
     }
 

@@ -60,13 +60,21 @@ builder.Services.AddSingleton(auth);
 
 var app = builder.Build();
 
-// ---------------------------------------------------------------- pipeline
+// ------------------------------------------------ pipeline
 // 统一异常处理：静默控制台，只写内部日志
 app.Use(async (ctx, next) =>
 {
     try
     {
         await next();
+    }
+    catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+    {
+        // 客户端主动断开（例如多线程下载器探测后重连），属于正常流程，不记录。
+    }
+    catch (IOException) when (ctx.RequestAborted.IsCancellationRequested)
+    {
+        // 同上：连接被对端关闭。
     }
     catch (Exception ex)
     {

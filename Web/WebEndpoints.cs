@@ -77,7 +77,8 @@ public static class WebEndpoints
         });
 
         // 下载整部作品为 ZIP（Store 模式，流式构建，支持 Range 断点续传）。
-        api.MapGet("/download/{kind}/{workId}", async (string kind, string workId, HttpContext ctx, AppData data) =>
+        api.MapMethods("/download/{kind}/{workId}", ["GET", "HEAD"],
+            async Task<IResult> (string kind, string workId, HttpContext ctx, AppData data) =>
         {
             var item = data.FindWork(kind, workId);
             if (item is null) return Results.NotFound(new { error = "not_found" });
@@ -89,9 +90,12 @@ public static class WebEndpoints
             if (total <= 0) return Results.NotFound(new { error = "no_files" });
 
             var fileName = $"{item.Title ?? item.WorkId}.zip";
-            var zipName = SanitizeAsciiFallback(item.WorkId);
 
-            return await ZipResults.WriteAsync(ctx, builder, total, fileName, zipName);
+            // HEAD 只返回头，方便下载器探测 Content-Length / Accept-Ranges。
+            if (HttpMethods.IsHead(ctx.Request.Method))
+                return ZipResults.Head(ctx, total, fileName);
+
+            return await ZipResults.WriteAsync(ctx, builder, total, fileName);
         });
 
         // 本地原图。使用查询参数避免 %2F 被路由解码导致的越界问题。
