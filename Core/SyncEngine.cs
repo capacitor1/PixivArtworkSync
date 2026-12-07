@@ -508,7 +508,8 @@ public sealed class SyncEngine
             PreviewPath = ToRelative(coverPath),
             CoverPath = ToRelative(coverPath),
             JsonPath = ToRelative(indexPath),
-            Bytes = 0,
+            // 小说体积以正文 TXT 的长度为准（封面图不计入）。
+            Bytes = File.Exists(textPath) ? new FileInfo(textPath).Length : 0,
             Changed = outcome == NovelOutcome.Changed,
             Tags = null,
         });

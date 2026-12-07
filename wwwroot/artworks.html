@@ -207,7 +207,13 @@ function renderRow(item) {
         el('div', { class: 'tl-foot' },
           el('span', {}, isNovel(item) ? '小说' : `${item.pageCount || 1} 页`),
           el('span', {}, fmt.bytes(item.bytes)),
-          el('span', {}, fmt.relative(item.downloadedAtMs))))));
+          el('span', {}, fmt.relative(item.downloadedAtMs)),
+          el('button', {
+            class: 'btn sm',
+            style: 'margin-left:auto',
+            title: '下载整部作品（ZIP）',
+            onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); downloadZip(item); },
+          }, '下载')))));
 }
 
 /* ---------------------------------------------------------------- waterfall view */
@@ -272,10 +278,34 @@ function renderCard(item) {
       el('span', {}, isNovel(item) ? '小说' : `${item.pageCount || 1} 页`),
       item.changed ? el('span', {}, '已更新') : null)));
 
+  // 悬停浮层内的下载按钮，需要阻止冒泡以免触发卡片跳转。
+  card.append(el('button', {
+    class: 'wf-download',
+    title: '下载整部作品（ZIP）',
+    onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); downloadZip(item); },
+  }, '↓'));
+
   return card;
 }
 
 /* ---------------------------------------------------------------- shared */
+
+/**
+ * 触发整部作品的 ZIP 下载。
+ *
+ * 后端使用 Store 模式流式构建并支持 Range，浏览器可显示进度、可断点续传。
+ */
+function downloadZip(item) {
+  const url = `api/download/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.workId)}`;
+  const safeTitle = (item.title || item.workId).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
+
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeTitle}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 
 /** R18：一次点击遮罩即显示；R18G：额外弹窗独立确认。 */
 function reveal(item, maskEl, r18g) {

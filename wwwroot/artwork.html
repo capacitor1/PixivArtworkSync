@@ -51,6 +51,11 @@
           <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
           <div class="small muted" id="meta"></div>
           <div class="small muted" style="margin-top:8px" id="changed"></div>
+
+          <div class="detail-actions">
+            <button class="btn primary" id="download-zip" style="width:100%">下载作品（ZIP）</button>
+          </div>
+
           <details style="margin-top:14px">
             <summary class="small muted" style="cursor:pointer">原始 JSON（未经修改）</summary>
             <div class="jsonbox" id="jsonbox">加载中…</div>
@@ -596,6 +601,27 @@ async function loadJson() {
     $('jsonbox').textContent = '（无法读取）';
   }
 }
+
+/* ---------------------------------------------------------------- download */
+
+/**
+ * 下载整部作品为 ZIP。
+ *
+ * 使用隐藏 <a download> 触发浏览器原生下载：
+ * 后端返回 Content-Length + Accept-Ranges，浏览器可显示进度并支持断点续传。
+ */
+$('download-zip').addEventListener('click', () => {
+  if (!data) return;
+
+  const url = `api/download/${encodeURIComponent(data.kind)}/${encodeURIComponent(data.workId)}`;
+  const safeTitle = (data.title || data.workId).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeTitle}.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+});
 
 load();
 </script>

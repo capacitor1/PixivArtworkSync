@@ -32,6 +32,16 @@ public sealed class AppSettings
     public int Profile404Threshold { get; set; } = 3;
 
     /// <summary>
+    /// 任务合并窗口（毫秒）。
+    ///
+    /// 当最早的任务到期时，会顺带把该时刻之后 N 毫秒内即将到期的任务一并执行，
+    /// 避免“多数任务挨得很近但不同时”导致频繁启动一两个任务的碎片化运行。
+    /// 0 表示不合并。
+    /// </summary>
+    [JsonPropertyName("taskMergeWindowMs")]
+    public int TaskMergeWindowMs { get; set; } = 600_000;
+
+    /// <summary>
     /// 同步失败（404 / 异常）后的重试间隔（毫秒）。
     /// 需要足够短，才能让连续 404 在合理时间内凑满删除阈值。
     /// </summary>
@@ -67,6 +77,7 @@ public sealed class AppSettings
         if (Init429Delay <= 0) Init429Delay = 30_000;
         if (Profile404Threshold <= 0) Profile404Threshold = 3;
         FailureRetryMs = Math.Clamp(FailureRetryMs, 60_000, 24 * 3600 * 1000);
+        TaskMergeWindowMs = Math.Clamp(TaskMergeWindowMs, 0, 6 * 3600 * 1000);
         if (TrafficHistoryHours < 72) TrafficHistoryHours = 72;
 
         Illust.Normalize();

@@ -8,6 +8,7 @@
   "downloadConcurrency": 32,
   "profile404Threshold": 3,
   "failureRetryMs": 600000,
+  "taskMergeWindowMs": 600000,
   "trafficHistoryHours": 72,
   "illust": {
     "initialIntervalMs": 172800000,

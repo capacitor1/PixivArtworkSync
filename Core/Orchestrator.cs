@@ -142,16 +142,19 @@ public sealed class Orchestrator
     {
         var now = Scheduler.Now;
         var authors = _data.SnapshotAuthors();
+        var manual = new List<DueTask>();
         var due = new List<DueTask>();
         var seen = new HashSet<(uint, string)>();
 
-        // 手动/恢复任务优先
-        foreach (var manual in _data.PeekManualQueue())
+        // 手动/恢复任务优先，且永远不参与合并延迟。
+        foreach (var task in _data.PeekManualQueue())
         {
-            if (seen.Add((manual.UserId, manual.Lane)))
-                due.Add(new DueTask(manual.UserId, manual.Lane, 0, true));
+            if (seen.Add((task.UserId, task.Lane)))
+                manual.Add(new DueTask(task.UserId, task.Lane, 0, true));
         }
 
+        // 先收集所有“已到期”和“即将到期”的候选。
+        var candidates = new List<DueTask>();
         lock (_data.DatabaseLock)
         {
             foreach (var author in authors)
@@ -161,20 +164,34 @@ public sealed class Orchestrator
                 var state = _data.GetOrCreateSyncState(author.UserId);
                 _scheduler.EnsureInitialized(state, author.Priority);
 
-                if (state.Illust.NextDueAtMs <= now && seen.Add((author.UserId, Constants.LaneIllust)))
-                    due.Add(new DueTask(author.UserId, Constants.LaneIllust, state.Illust.NextDueAtMs, false));
-
                 var novelsAllowed = _settings.Current.Novel.Enabled && author.NovelsEnabled != false;
-                if (novelsAllowed && state.Novel.NextDueAtMs <= now && seen.Add((author.UserId, Constants.LaneNovel)))
-                    due.Add(new DueTask(author.UserId, Constants.LaneNovel, state.Novel.NextDueAtMs, false));
+
+                candidates.Add(new DueTask(author.UserId, Constants.LaneIllust, state.Illust.NextDueAtMs, false));
+                if (novelsAllowed)
+                    candidates.Add(new DueTask(author.UserId, Constants.LaneNovel, state.Novel.NextDueAtMs, false));
             }
         }
 
+        var ready = candidates.Where(t => t.DueAtMs <= now).OrderBy(t => t.DueAtMs).ToList();
+
+        // 没有到期任务：返回空，让上层继续等待。
+        if (ready.Count == 0) return manual;
+
+        // 合并窗口：以最早到期时刻为基准，把 N 毫秒内即将到期的任务一并纳入。
+        var mergeWindow = Math.Max(0, _settings.Current.TaskMergeWindowMs);
+        var cutoff = now + mergeWindow;
+
+        foreach (var task in candidates)
+        {
+            if (task.DueAtMs > cutoff) continue;
+            if (seen.Add((task.UserId, task.Lane)))
+                due.Add(task);
+        }
+
         var priorities = authors.ToDictionary(a => a.UserId, a => a.Priority);
-        return [.. due
-            .OrderByDescending(t => t.Manual)
-            .ThenByDescending(t => priorities.GetValueOrDefault(t.UserId))
-            .ThenBy(t => t.DueAtMs)];
+
+        return [.. manual
+            .Concat(due.OrderByDescending(t => priorities.GetValueOrDefault(t.UserId)).ThenBy(t => t.DueAtMs))];
     }
 
     private async Task ExecuteTasksAsync(List<DueTask> tasks, CancellationToken outer)

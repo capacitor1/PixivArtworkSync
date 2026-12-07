@@ -131,6 +131,7 @@ DownloadedNovels.bytes       # 旧格式保持不变
   "downloadConcurrency": 32,
   "profile404Threshold": 3,
   "failureRetryMs": 600000,
+  "taskMergeWindowMs": 600000,
   "trafficHistoryHours": 72,
   "illust": {
     "initialIntervalMs": 172800000,
@@ -342,3 +343,36 @@ new JsonSerializerOptions { WriteIndented = true }   // 默认转义器、无驼
 
 
 
+
+
+### 任务合并
+
+单个任务到期后如果立刻运行，很容易出现“多次启动、每次只处理一两个作者”的碎片化情况，
+因为多数任务的到期时间挨得很近但并不同时。
+
+`taskMergeWindowMs`（默认 600000，即 10 分钟）定义了合并窗口：
+当有任务到期时，会顺带把该时刻之后 N 毫秒内即将到期的任务一并纳入本次运行。
+设为 0 表示关闭合并，恢复“到期即跑”。
+
+### 作品 ZIP 下载
+
+作品页（详情视图与瀑布流）提供下载按钮，可把整部作品打包为 ZIP：
+
+- **Store 模式**（不压缩），避免对大图做无意义的 CPU 压缩；
+- **流式构建**：总长度在读取文件头时预先算出，数据直接从磁盘写入响应，不落任何临时文件；
+- **支持断点续传**：返回 `Accept-Ranges: bytes` 与 `Content-Length`，支持单段 `Range` 请求，
+  浏览器可显示进度、中断后可续传。
+
+打包内容：
+
+| 类型 | 包含文件 |
+| --- | --- |
+| 图片 / 漫画 | `{id}_idx.json` + 全部 `{id}_p*.ext` |
+| 动图 | `{id}_idx.json` + `{id}_ugoira.json` + 动画 zip |
+| 小说 | `{id}_idx.json` + `{id}.txt` + `{id}_cover.jpg` |
+
+接口：`GET /pixiv/api/download/{kind}/{workId}`
+
+### 小说体积统计
+
+`updates/{date}.json` 中小说条目的 `bytes` 以正文 TXT 的文件长度为准（封面图不计入）。

@@ -76,6 +76,24 @@ public static class WebEndpoints
             return Results.Ok(profile);
         });
 
+        // 下载整部作品为 ZIP（Store 模式，流式构建，支持 Range 断点续传）。
+        api.MapGet("/download/{kind}/{workId}", async (string kind, string workId, HttpContext ctx, AppData data) =>
+        {
+            var item = data.FindWork(kind, workId);
+            if (item is null) return Results.NotFound(new { error = "not_found" });
+
+            var builder = new ZipStreamBuilder();
+            CollectWorkFiles(data, item, builder);
+
+            var total = builder.TotalLength();
+            if (total <= 0) return Results.NotFound(new { error = "no_files" });
+
+            var fileName = $"{item.Title ?? item.WorkId}.zip";
+            var zipName = SanitizeAsciiFallback(item.WorkId);
+
+            return await ZipResults.WriteAsync(ctx, builder, total, fileName, zipName);
+        });
+
         // 本地原图。使用查询参数避免 %2F 被路由解码导致的越界问题。
         api.MapGet("/media", (string? p, AppData data) =>
         {
@@ -289,6 +307,68 @@ public static class WebEndpoints
         l.LastActivityAtMs, Math.Round(l.Activity, 4), l.StaleCount, l.RunCount, l.TotalWorks, l.DownloadedWorks);
 
     /// <summary>阻止 ../ 越界访问。</summary>
+    /// <summary>
+    /// 收集一部作品的全部本地文件，按 ZIP 内的相对路径登记。
+    ///
+    /// - 图片/漫画：{id}_idx.json + 全部 {id}_p*.ext
+    /// - 动图：{id}_idx.json + {id}_ugoira.json + 动画 zip
+    /// - 小说：{id}_idx.json + {id}.txt + {id}_cover.jpg
+    /// </summary>
+    private static void CollectWorkFiles(AppData data, DailyUpdateItem item, ZipStreamBuilder builder)
+    {
+        if (item.JsonPath is null) return;
+
+        var indexFull = Path.Combine(data.SaveBasePath, item.JsonPath);
+        var dir = Path.GetDirectoryName(indexFull);
+        if (string.IsNullOrEmpty(dir)) return;
+
+        // 作品 JSON 本身
+        builder.AddFile($"{item.WorkId}_idx.json", indexFull);
+
+        if (item.Kind == Constants.KindNovel)
+        {
+            builder.AddFile($"{item.WorkId}.txt", Path.Combine(dir, $"{item.WorkId}.txt"));
+            builder.AddFile($"{item.WorkId}_cover.jpg", Path.Combine(dir, $"{item.WorkId}_cover.jpg"));
+            return;
+        }
+
+        if (item.Kind == Constants.KindUgoira)
+        {
+            builder.AddFile($"{item.WorkId}_ugoira.json", Path.Combine(dir, $"{item.WorkId}_ugoira.json"));
+
+            // 动画 zip：名称来自 ugoira metadata，这里直接找目录下的 zip。
+            if (Directory.Exists(dir))
+            {
+                foreach (var zip in Directory.EnumerateFiles(dir, "*.zip"))
+                {
+                    var name = Path.GetFileName(zip);
+                    // 只取该作品的 zip（{id}.zip 或 {id}_ugoira*.zip）
+                    if (name.StartsWith(item.WorkId, StringComparison.Ordinal))
+                        builder.AddFile(name, zip);
+                }
+            }
+
+            return;
+        }
+
+        // 图片 / 漫画：所有分页原图
+        if (Directory.Exists(dir))
+        {
+            foreach (var file in Directory.EnumerateFiles(dir, $"{item.WorkId}_p*"))
+            {
+                var name = Path.GetFileName(file);
+                var stem = Path.GetFileNameWithoutExtension(name);
+
+                // 排除 * _idx.json 之类的非分页文件
+                if (stem.EndsWith("_idx", StringComparison.OrdinalIgnoreCase)) continue;
+
+                builder.AddFile(name, file);
+            }
+        }
+    }
+
+    private static string SanitizeAsciiFallback(string workId) => $"{workId}.zip";
+
     private static string? SafeResolve(string basePath, string? relative)
     {
         if (string.IsNullOrWhiteSpace(relative)) return null;

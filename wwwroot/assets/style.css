@@ -903,3 +903,37 @@ dialog .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 
   font-size: 14px;
   border-radius: var(--radius-sm);
 }
+
+/* ---------------------------------------------------------------- download */
+
+.detail-actions { margin-top: 18px; }
+
+/* 瀑布流卡片左上角下载按钮，悬停时显示 */
+.wf-download {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: rgba(10, 10, 9, .74);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity .16s, transform .16s, background .16s;
+  z-index: 3;
+}
+
+.wf-card:hover .wf-download { opacity: 1; transform: translateY(0); }
+.wf-download:hover { background: var(--accent); }
+
+/* 卡片本身有 wf-kind 在左上角，下载按钮放到右上角避免重叠 */
+.wf-download { left: auto; right: 6px; }
+.wf-card .wf-pid { right: 6px; top: 34px; }
