@@ -1,4 +1,4 @@
-using System.Text.Json.Serialization;
+using PixivArtworkSync.Core;
 
 namespace PixivArtworkSync.Model;
 
@@ -32,8 +32,9 @@ public static class IdBinaryFile
 
         var bytes = new byte[ids.Length * sizeof(uint)];
         Buffer.BlockCopy(ids, 0, bytes, 0, bytes.Length);
-        var temp = path + ".tmp";
-        File.WriteAllBytes(temp, bytes);
-        File.Move(temp, path, true);
+
+        // 与 JSON 文件一致：临时文件 + 带重试的原子替换，
+        // 避免杀毒软件/索引器短暂占用目标文件导致 UnauthorizedAccessException。
+        JsonFile.WriteBytes(path, bytes);
     }
 }

@@ -47,6 +47,61 @@ public static class JsonFile
     public static byte[] SerializePixivBytes<T>(T value)
         => Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value, PixivOptions));
 
+    /// <summary>
+    /// 原子替换文件（temp → 目标）。
+    ///
+    /// Windows 上目标文件被其他进程短暂持有（杀毒软件扫描、编辑器打开、索引服务）时，
+    /// File.Move 抛出的可能是 <see cref="UnauthorizedAccessException"/> 而不是 IOException，
+    /// 甚至会抛 IOException("文件正被占用")。两者都要重试。
+    /// 重试耗尽后仍失败则退化为“直接覆盖写目标文件”，避免因为第三方软件瞬时占用而中断同步。
+    /// </summary>
+    private static void ReplaceFile(string temp, string path)
+    {
+        // 第一轮：File.Move 快速重试，覆盖绝大多数杀毒/索引器的瞬时占用。
+        if (TryMove(temp, path, attempts: 10, baseDelayMs: 20)) return;
+
+        // 第二轮：File.Move 失败通常是目标文件被打开。改用覆盖写，
+        // 大多数以 FileShare.Read 打开的句柄允许覆盖内容。给更长的退避时间。
+        for (var attempt = 0; attempt < 15; attempt++)
+        {
+            try
+            {
+                File.Copy(temp, path, true);
+                TryDelete(temp);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 14) throw;
+                Thread.Sleep(Math.Min(100 * (attempt + 1), 500));
+            }
+        }
+    }
+
+    private static bool TryMove(string temp, string path, int attempts, int baseDelayMs)
+    {
+        for (var attempt = 0; attempt < attempts; attempt++)
+        {
+            try
+            {
+                File.Move(temp, path, true);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == attempts - 1) return false;
+                Thread.Sleep(Math.Min(baseDelayMs * (attempt + 1), 200));
+            }
+        }
+
+        return false;
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); } catch { }
+    }
+
     /// <summary>原子写入字节（无 BOM），用于需要哈希一致性的 Pixiv 内容文件。</summary>
     public static void WriteBytes(string path, byte[] bytes)
     {
@@ -58,7 +113,7 @@ public static class JsonFile
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             var temp = path + ".tmp";
             File.WriteAllBytes(temp, bytes);
-            File.Move(temp, path, true);
+            ReplaceFile(temp, path);
         }
         finally
         {
@@ -127,19 +182,7 @@ public static class JsonFile
             var temp = path + ".tmp";
             File.WriteAllText(temp, json, new UTF8Encoding(false));
 
-            // 某些杀毒软件/索引器会短暂占用目标文件，做几次短重试。
-            for (var attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    File.Move(temp, path, true);
-                    break;
-                }
-                catch (IOException) when (attempt < 4)
-                {
-                    Thread.Sleep(30);
-                }
-            }
+            ReplaceFile(temp, path);
         }
         finally
         {
@@ -157,7 +200,7 @@ public static class JsonFile
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             var temp = path + ".tmp";
             File.WriteAllText(temp, content, new UTF8Encoding(false));
-            File.Move(temp, path, true);
+            ReplaceFile(temp, path);
         }
         finally
         {
