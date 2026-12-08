@@ -22,6 +22,12 @@
       <button data-view="details" class="on">详情</button>
       <button data-view="waterfall">瀑布流</button>
     </div>
+
+    <div class="seg" id="kind-filter" title="筛选显示的作品类别">
+      <button data-kind="illust" class="on">图片</button>
+      <button data-kind="novel" class="on">小说</button>
+    </div>
+
     <span class="small muted" id="view-hint">逐条展示标题与标签</span>
     <div class="spacer" style="flex:1"></div>
     <button class="btn sm" id="show-r18" title="一键显示限制级（R-18）作品，R-18G 仍需单独确认">显示所有</button>
@@ -50,6 +56,9 @@ let currentDate = null;
 let days = [];
 let items = [];
 let view = localStorage.getItem(VIEW_KEY) || 'details';
+
+// 类别筛选：默认两者都显示。不持久化，每次进页面都重置。
+const filters = { illust: true, novel: true };
 
 // “显示所有”不持久化：每次进页面都要重新点击。
 let showAllR18 = false;
@@ -130,27 +139,48 @@ async function loadArtworks() {
 
   items = data.items || [];
   $('day-meta').textContent = `${currentDate} · ${items.length} 件`;
-  $('count-hint').textContent = `${items.length} 件`;
 
   render();
+}
+
+/**
+ * 按类别筛选。
+ *
+ * 图片按钮控制 illust / manga / ugoira，小说按钮控制 novel。
+ * 两者都关闭时列表为空（预期行为）。筛选状态不持久化。
+ */
+function filteredItems() {
+  return items.filter(i => (i.kind === 'novel' ? filters.novel : filters.illust));
 }
 
 function render() {
   $('details-wrap').style.display = view === 'details' ? '' : 'none';
   $('waterfall-wrap').style.display = view === 'waterfall' ? '' : 'none';
   [...$('view-switch').children].forEach(b => b.classList.toggle('on', b.dataset.view === view));
+
+  // 类别筛选按钮的开关状态
+  [...$('kind-filter').children].forEach(b => b.classList.toggle('on', !!filters[b.dataset.kind]));
+
   $('view-hint').textContent = view === 'details' ? '逐条展示标题与标签' : '紧凑图片，悬停查看信息';
 
-  if (!items.length) {
+  const visible = filteredItems();
+  $('count-hint').textContent = visible.length === items.length
+    ? `${items.length} 件`
+    : `${visible.length} / ${items.length} 件`;
+
+  if (!visible.length) {
+    $('timeline').textContent = '';
+    $('waterfall').textContent = '';
+
     if (view === 'details') {
-      $('timeline').textContent = '';
-      $('timeline').append(el('div', { class: 'empty' }, '这一天没有更新'));
+      $('timeline').append(el('div', { class: 'empty' },
+        items.length ? '当前筛选下没有作品' : '这一天没有更新'));
     }
     return;
   }
 
-  if (view === 'details') renderDetails();
-  else renderWaterfall();
+  if (view === 'details') renderDetails(visible);
+  else renderWaterfall(visible);
 }
 
 $('view-switch').addEventListener('click', ev => {
@@ -161,12 +191,20 @@ $('view-switch').addEventListener('click', ev => {
   render();
 });
 
+$('kind-filter').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-kind]');
+  if (!btn) return;
+  const key = btn.dataset.kind;
+  filters[key] = !filters[key];
+  render();
+});
+
 /* ---------------------------------------------------------------- details view */
 
-function renderDetails() {
+function renderDetails(list) {
   const box = $('timeline');
   box.textContent = '';
-  for (const item of items) box.append(renderRow(item));
+  for (const item of list) box.append(renderRow(item));
 }
 
 function renderRow(item) {
@@ -218,11 +256,11 @@ function renderRow(item) {
 
 /* ---------------------------------------------------------------- waterfall view */
 
-function renderWaterfall() {
+function renderWaterfall(list) {
   const box = $('waterfall');
   box.textContent = '';
 
-  for (const item of items) box.append(renderCard(item));
+  for (const item of list) box.append(renderCard(item));
 }
 
 function renderCard(item) {
@@ -369,3 +407,4 @@ bindShowAll();
 </script>
 </body>
 </html>
+
