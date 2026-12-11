@@ -15,16 +15,9 @@ public sealed record PlanLane(
 /// <summary>计划图上的一个任务点。Lane 为 illust/novel；Past=true 表示真实发生过。</summary>
 public sealed record PlanHit(long AtMs, string Lane, bool Past);
 /// <summary>
-/// 智能调度核心。
-///
-/// 设计：
-/// 1. 每个作者的每条通道（图片 / 小说）各有独立的 intervalMs 与 nextDueAtMs。
-/// 2. 首次同步只做基线记录，不调整间隔（“从设定的初始值开始”）。
-/// 3. 之后按实际观测到的更新速率（EMA 平滑）修正基础间隔，并叠加作品量因子：
-///    - 活跃 + 作品多 → 趋向初始值附近的更短间隔；
-///    - 长期无更新 → 按 staleGrowth 逐步膨胀，直到 maxIntervalMs。
-/// 4. 优先级 0~10 以乘性因子作用在基础间隔上。
-/// 5. 全部使用 double 毫秒运算，存储也是 double，避免整数截断漂移。
+/// 智能调度核心：每个作者的图片/小说通道独立维护间隔与到期时间，
+/// 按实际更新速率（EMA）和作品量修正间隔，连续无更新则逐步膨胀到上限。
+/// 全部使用 double 毫秒，避免整数截断漂移。
 /// </summary>
 public sealed class Scheduler
 {
@@ -207,15 +200,8 @@ public sealed class Scheduler
     }
 
     /// <summary>
-    /// 同步失败（如作者 404、网络异常）时调用：把到期时间顺延一小段时间。
-    ///
-    /// 这是调度器的安全阀：任何未能正常完成的同步都必须推进 NextDueAtMs，
-    /// 否则该通道会永远处于“已到期”状态，导致无限紧循环。
-    ///
-    /// 两点设计取舍：
-    /// 1. 失败不是“内容没更新”，不能套用 staleGrowth 膨胀逻辑；
-    /// 2. 探测间隔必须远小于正常更新间隔，否则 404 作者要等好几天才凑满删除阈值。
-    ///    因此失败后固定按短间隔重试（默认 10 分钟），让 3 次判定在半小时内完成。
+    /// 同步失败后按短间隔重试。必须推进 NextDueAtMs，否则通道会一直“已到期”而无限紧循环；
+    /// 失败不等于内容无更新，不能套用 staleGrowth。
     /// </summary>
     public void RecordFailedRun(AuthorSyncState state, string lane, int priority)
     {
@@ -251,14 +237,7 @@ public sealed class Scheduler
         lane.NextDueAtMs = Now + (long)lane.IntervalMs;
     }
 
-    /// <summary>
-    /// 计划时间轴（每作者一条泳道）。
-    ///
-    /// 改为“描点”而非“估算长度”：
-    ///   - 未来 14 天：按 nextDueAtMs 与实际间隔推算出的任务触发点；
-    ///   - 过去 14 天：来自 SyncDatabase 里真实发生过的任务记录。
-    /// 图片与小说各自是一个点，由前端按颜色区分；同一时刻两者都有则合成一个点。
-    /// </summary>
+    /// <summary>计划时间轴：未来按 nextDueAtMs 推算，过去读取真实任务记录；图片/小说各一个点。</summary>
     public List<PlanLane> BuildPlanLanes(IEnumerable<(AuthorEntry Author, AuthorSyncState State)> authors,
         int futureDays = 14, int pastDays = 14)
     {

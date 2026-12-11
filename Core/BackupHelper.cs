@@ -10,16 +10,18 @@ public static class BackupHelper
         if (!File.Exists(jsonPath)) return;
 
         var zipPath = jsonPath + ".backup.zip";
-        var mode = File.Exists(zipPath) ? FileMode.Open : FileMode.Create;
+        var isUpdate = File.Exists(zipPath);
 
         try
         {
-            using var fs = new FileStream(zipPath, mode, FileAccess.ReadWrite, FileShare.None);
-            using var archive = new ZipArchive(fs, mode == FileMode.Create ? ZipArchiveMode.Create : ZipArchiveMode.Update, leaveOpen: true);
+            using var fs = new FileStream(zipPath, isUpdate ? FileMode.Open : FileMode.Create,
+                FileAccess.ReadWrite, FileShare.None);
+            using var archive = new ZipArchive(fs, isUpdate ? ZipArchiveMode.Update : ZipArchiveMode.Create,
+                leaveOpen: true);
 
-            var entryName = $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.json";
-            var existing = archive.GetEntry(entryName);
-            if (existing is not null) archive.GetEntry(entryName)!.Delete();
+            var entryName = $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.json";
+            // Create 模式不允许读取条目；Update 模式下同名条目直接覆盖。
+            if (isUpdate) archive.GetEntry(entryName)?.Delete();
 
             var entry = archive.CreateEntry(entryName, CompressionLevel.Fastest);
             using var entryStream = entry.Open();

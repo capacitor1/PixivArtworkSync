@@ -6,15 +6,8 @@ using PixivArtworkSync.Config;
 namespace PixivArtworkSync.Core;
 
 /// <summary>
-/// 文件下载器。
-///
-/// 关键修复（相对 FPBD）：Pixiv 图片服务器不返回 ETag，只返回 Last-Modified。
-/// 旧实现用 ETag 做断点续传一致性校验，等于永远校验失败或永远通过，
-/// 既可能拼出损坏文件，也可能重复下载整份内容。这里改为：
-///   1. 请求时带 Range + If-Range: Last-Modified；
-///   2. 收到 206 时比对 Last-Modified 与 Content-Range 总长；
-///   3. 任何不一致都丢弃半成品，从零重新下载。
-/// 网络错误无限重试；404 记录日志后跳过。
+/// 文件下载器。Pixiv 不返回 ETag，断点续传用 Range + If-Range(Last-Modified)；
+/// 206 时校验 Last-Modified 与 Content-Range 总长，不一致就从零重下。
 /// </summary>
 public sealed class DownloadService
 {

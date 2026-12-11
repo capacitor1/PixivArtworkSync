@@ -19,19 +19,9 @@ public sealed class SyncOutcome
 }
 
 /// <summary>
-/// 单作者同步。行为沿用 FPBD：
-/// - 抓 profile/all 与完整 profile，写 profile.json（全文件 SHA256 一致才不动）、list.json、头像/背景。
-/// - 图片：已下载集合内直接跳过；否则读/取作品 JSON，保存 {id}_idx.json 后下载原图。
-/// - ugoira：额外取 ugoira_meta，保存 {id}_ugoira.json 并下载 zip。
-/// - 小说：拉取最新 JSON 与本地 {id}_idx.json 做 SHA256 比较；变化则归档旧文件并重写，
-///   同时记录 content hash 以识别“旧小说被作者改动”。
-///
-/// 相对 FPBD 的修复：
-/// - 下载全部 await（旧代码弃元导致失败不可见、任务提前收尾）。
-/// - 同一 run 内 profile 只取一次（图片/小说两条通道共享缓存）。
-/// - 本地缓存 JSON 损坏时重新抓取，不保留坏文件。
-/// - AI 规则跳过的作品写入 ignoredIllusts，避免每次重复请求。
-/// - 作者目录名统一由 profile 推导，避免小说先运行时目录错位。
+/// 单作者同步：profile/list、图片/动图、小说。
+/// 小说是否更新看正文 TXT 的 SHA256；API JSON 的 SHA256 仅决定旧 JSON 是否归档。
+/// 相对 FPBD 修正了下载弃元、profile 重复请求、坏缓存与作者目录错位。
 /// </summary>
 public sealed class SyncEngine
 {
@@ -439,14 +429,13 @@ public sealed class SyncEngine
         return result;
     }
 
-    private enum NovelOutcome { Skipped, New, Changed }
-
     private async Task<NovelOutcome> SyncOneNovelAsync(AuthorEntry author, string authorName, uint novelId,
         string saveFolder, AuthorSyncState state, CancellationToken ct)
     {
         var indexPath = Path.Combine(saveFolder, $"{novelId}_idx.json");
         var textPath = Path.Combine(saveFolder, $"{novelId}.txt");
         var coverPath = Path.Combine(saveFolder, $"{novelId}_cover.jpg");
+        var id = novelId.ToString();
 
         var novel = await _pixiv.GetJsonAsync(
             $"https://www.pixiv.net/ajax/novel/{novelId}?time={Scheduler.Now}",
@@ -459,38 +448,21 @@ public sealed class SyncEngine
         var contentHash = BackupHelper.Sha256Hex(System.Text.Encoding.UTF8.GetBytes(content));
 
         var bytes = JsonFile.SerializePixivBytes(novel);
-        var fileHash = BackupHelper.Sha256Hex(bytes);
+        var apiHash = BackupHelper.Sha256Hex(bytes);
 
-        state.NovelHashes.TryGetValue(novelId.ToString(), out var previousHash);
-        var contentChanged = previousHash is not null && previousHash != contentHash;
+        state.NovelHashes.TryGetValue(id, out var stateHash);
 
-        NovelOutcome outcome;
-        if (File.Exists(indexPath))
-        {
-            var localHash = BackupHelper.Sha256Hex(indexPath);
-            if (localHash == fileHash)
-            {
-                if (!File.Exists(textPath)) await File.WriteAllTextAsync(textPath, content, ct);
-                state.NovelHashes[novelId.ToString()] = contentHash;
-                _downloadedNovels.Add(novelId);
-                return NovelOutcome.Skipped;
-            }
+        // API 哈希只决定是否归档；是否更新看正文 TXT。
+        var outcome = NovelChangeDetector.Apply(indexPath, textPath, content, bytes, apiHash, contentHash, stateHash);
 
-            BackupHelper.ArchiveAndDelete(indexPath);
-            await File.WriteAllBytesAsync(indexPath, bytes, ct);
-            await File.WriteAllTextAsync(textPath, content, ct);
-            outcome = contentChanged ? NovelOutcome.Changed : NovelOutcome.New;
-        }
-        else
-        {
-            await File.WriteAllBytesAsync(indexPath, bytes, ct);
-            await File.WriteAllTextAsync(textPath, content, ct);
-            outcome = NovelOutcome.New;
-        }
+        state.NovelHashes[id] = contentHash;
+        var firstIndex = _downloadedNovels.Add(novelId);
 
-        state.NovelHashes[novelId.ToString()] = contentHash;
-        _downloadedNovels.Add(novelId);
-        PersistIndexes();
+        // 已索引且无变化时不重复落盘，避免每轮都重写索引文件。
+        if (outcome != NovelOutcome.Skipped || firstIndex) PersistIndexes();
+
+        // 元数据变化不算更新：不写 updates，不重下封面。
+        if (outcome == NovelOutcome.Skipped) return outcome;
 
         var coverUrl = body["coverUrl"]?.GetValue<string>();
         if (!string.IsNullOrEmpty(coverUrl))
@@ -498,7 +470,7 @@ public sealed class SyncEngine
 
         _data.RecordDailyUpdate(new DailyUpdateItem
         {
-            WorkId = novelId.ToString(),
+            WorkId = id,
             Kind = Constants.KindNovel,
             AuthorId = author.UserId,
             AuthorName = authorName,

@@ -100,6 +100,7 @@ DownloadedNovels.bytes       # 旧格式保持不变
    例如 `priorityInfluence=0.6` 时，10 级优先级的间隔是 0 级的 40%。
 6. **小说内容变更**：除新增小说外，已有小说 `content` 的 SHA256 变化也计入活跃度，
    权重为 `contentChangeWeight`（默认 2 倍）。变更有独立记录，作品页会标记"内容更新"。
+   点赞/收藏/浏览数等元数据变化不计入更新。
 
 所有间隔单位都是**毫秒**，内部用 `double` 计算并存盘，避免整数截断漂移。
 上下限、初始值、权重全部可在 `Settings.json` 调整。
@@ -333,8 +334,9 @@ dotnet publish -c Release
 new JsonSerializerOptions { WriteIndented = true }   // 默认转义器、无驼峰、无 BOM
 ```
 
-这是刻意保留的：同步时用全文件 SHA256 判断内容是否变化，任何序列化差异都会让
-未改动的文件被误判为"已更新"并重复归档进 `.backup.zip`。
+这是刻意保留的：作品 JSON 用全文件 SHA256 判断是否需要归档备份，
+任何序列化差异都会让未改动的文件被重复归档进 `.backup.zip`。
+（小说是否"更新"不看 JSON，而是看正文 TXT 的 SHA256。）
 
 ### PAS 自身文件的格式
 

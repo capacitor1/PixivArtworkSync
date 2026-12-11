@@ -310,13 +310,9 @@ public static class WebEndpoints
         Math.Round(l.IntervalMs, 2), Math.Round(l.BaseIntervalMs, 2), l.NextDueAtMs, l.LastRunAtMs,
         l.LastActivityAtMs, Math.Round(l.Activity, 4), l.StaleCount, l.RunCount, l.TotalWorks, l.DownloadedWorks);
 
-    /// <summary>阻止 ../ 越界访问。</summary>
     /// <summary>
     /// 收集一部作品的全部本地文件，按 ZIP 内的相对路径登记。
-    ///
-    /// - 图片/漫画：{id}_idx.json + 全部 {id}_p*.ext
-    /// - 动图：{id}_idx.json + {id}_ugoira.json + 动画 zip
-    /// - 小说：{id}_idx.json + {id}.txt + {id}_cover.jpg
+    /// 图片/漫画：{id}_idx.json + {id}_p*.ext；动图：+ {id}_ugoira.json + zip；小说：+ {id}.txt + 封面。
     /// </summary>
     private static void CollectWorkFiles(AppData data, DailyUpdateItem item, ZipStreamBuilder builder)
     {
@@ -371,8 +367,7 @@ public static class WebEndpoints
         }
     }
 
-    private static string SanitizeAsciiFallback(string workId) => $"{workId}.zip";
-
+    /// <summary>阻止 ../ 越界访问。</summary>
     private static string? SafeResolve(string basePath, string? relative)
     {
         if (string.IsNullOrWhiteSpace(relative)) return null;

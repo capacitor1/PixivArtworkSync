@@ -37,9 +37,8 @@ public static class JsonFile
     };
 
     /// <summary>
-    /// 与 FPBD 完全一致的序列化选项：new JsonSerializerOptions { WriteIndented = true }。
-    /// 必须逐字节一致，否则 profile.json / list.json / 作品 JSON 的全文件 SHA256 会变化，
-    /// 导致每次同步都把未改动的文件当成“已更新”而重复归档。
+    /// 与 FPBD 一致的序列化选项（WriteIndented = true）。
+    /// 必须逐字节一致，否则全文件 SHA256 变化会让未改动的文件被重复归档。
     /// </summary>
     public static readonly JsonSerializerOptions PixivOptions = new() { WriteIndented = true };
 
@@ -49,19 +48,15 @@ public static class JsonFile
 
     /// <summary>
     /// 原子替换文件（temp → 目标）。
-    ///
-    /// Windows 上目标文件被其他进程短暂持有（杀毒软件扫描、编辑器打开、索引服务）时，
-    /// File.Move 抛出的可能是 <see cref="UnauthorizedAccessException"/> 而不是 IOException，
-    /// 甚至会抛 IOException("文件正被占用")。两者都要重试。
-    /// 重试耗尽后仍失败则退化为“直接覆盖写目标文件”，避免因为第三方软件瞬时占用而中断同步。
+    /// Windows 上文件被短暂占用时可能抛 UnauthorizedAccessException 或 IOException，均需重试；
+    /// Move 失败后退化为覆盖写，避免因第三方软件占用而中断同步。
     /// </summary>
     private static void ReplaceFile(string temp, string path)
     {
-        // 第一轮：File.Move 快速重试，覆盖绝大多数杀毒/索引器的瞬时占用。
+        // 第一轮：File.Move 快速重试。
         if (TryMove(temp, path, attempts: 10, baseDelayMs: 20)) return;
 
-        // 第二轮：File.Move 失败通常是目标文件被打开。改用覆盖写，
-        // 大多数以 FileShare.Read 打开的句柄允许覆盖内容。给更长的退避时间。
+        // 第二轮：目标被打开时 Move 会失败，改用覆盖写并延长退避。
         for (var attempt = 0; attempt < 15; attempt++)
         {
             try

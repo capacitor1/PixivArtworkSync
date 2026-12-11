@@ -33,8 +33,7 @@ public static class IdBinaryFile
         var bytes = new byte[ids.Length * sizeof(uint)];
         Buffer.BlockCopy(ids, 0, bytes, 0, bytes.Length);
 
-        // 与 JSON 文件一致：临时文件 + 带重试的原子替换，
-        // 避免杀毒软件/索引器短暂占用目标文件导致 UnauthorizedAccessException。
+        // 复用 JsonFile 的带重试原子替换。
         JsonFile.WriteBytes(path, bytes);
     }
 }
