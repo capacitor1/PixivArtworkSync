@@ -1,16 +1,17 @@
 # PixivArtworkSync (PAS)
 
 Pixiv 作者作品自动同步器。由 [FurinaPixivBatchDown (FPBD)](https://github.com/capacitor1/FurinaPixivBatchDown) 重写而来，
-核心变化是**从"固定间隔全量轮询"改为"按作者智能排期"**，并新增本地 Web 面板与远程管理。
+核心变化是**从「固定间隔全量轮询」改为「按作者智能排期」**，并提供本地 Web 面板与远程管理。
 
 - .NET 10 / ASP.NET Core Minimal API
 - 发布为 `win-x64` 单文件，依赖系统共享运行时
-- 控制台默认静默，所有状态通过本地 Web 页面查看
+- 控制台默认静默，状态通过 Web 页面查看
 
 ## 下载
 
-前往 [Releases](https://github.com/capacitor1/PixivArtworkSync/releases) 下载 `PixivArtworkSync-vX.Y.Z-win-x64.zip`，
-解压后直接运行 `PixivArtworkSync.exe`。需要系统已安装 **.NET 10 运行时（Desktop 或 ASP.NET Core）**。
+前往 [Releases](https://github.com/capacitor1/PixivArtworkSync/releases) 下载
+`PixivArtworkSync-vX.Y.Z-win-x64.zip`，解压后直接运行 `PixivArtworkSync.exe`。
+需要系统已安装 **.NET 10 运行时（Desktop 或 ASP.NET Core）**。
 
 首次启动会在同目录生成 `Settings.json`，填写 `cookie` 与管理密码后重启即可。
 
@@ -23,20 +24,20 @@ Pixiv 作者作品自动同步器。由 [FurinaPixivBatchDown (FPBD)](https://gi
 ```
 PixivArtworkSync.exe
 Settings.json            # 配置（首次启动自动生成）
-Authors.json             # 作者列表（JSON 数组，支持 priority）
-SyncDatabase.json        # 智能同步数据库（间隔、样本、活跃度、小说哈希）
+Authors.json             # 作者列表
+SyncDatabase.json        # 智能同步数据库（间隔、样本、活跃度、流量、小说哈希）
 SyncState.json           # 运行状态（中断恢复、手动队列）
-logs/                    # 内部日志（按天，控制台不输出）
-wwwroot/                 # Web 前端（随程序发布）
-tools/migrate_authors.py # 作者列表迁移：bytes → Authors.json（不参与编译）
-favicon.ico
+updates/                 # 按天记录的作品更新清单
+logs/                    # 内部日志（按天）
+wwwroot/                 # Web 前端
+tools/migrate_authors.py # 作者列表迁移工具（不参与编译）
 ```
 
 作品目录（`saveBasePath`，默认 `./Pixiv`）：
 
 ```
 {作者名} [{userId}]/
-    profile.json             # 与 FPBD 完全一致的写入方式（全文件 SHA256 比对）
+    profile.json             # 与 FPBD 一致的写入方式（全文件 SHA256 比对）
     list.json                # profile/all 原始结果
     avatar.png / bg.png
     Illusts/
@@ -47,8 +48,6 @@ favicon.ico
         {id}_idx.json
         {id}.txt
         {id}_cover.jpg
-updates/
-    2026-12-03.json          # 当天实时更新的作品清单（作品页唯一数据源）
 DownloadedIllusts.bytes      # 旧格式保持不变
 DownloadedNovels.bytes       # 旧格式保持不变
 ```
@@ -67,7 +66,7 @@ DownloadedNovels.bytes       # 旧格式保持不变
    ```
 2. 启动程序。控制台无输出，用浏览器打开 `http://localhost:59002/pixiv/`。
 3. 在 `/admin` 添加作者（粘贴用户 ID 或主页链接），设置优先级 0–10。
-4. 首次启动会立即为所有作者排一次队（补全历史），之后按智能间隔运行。
+4. 首次启动会立即为所有作者排队补全历史，之后按智能间隔运行。
 
 > 默认 `web.pathBase` 为 `/pixiv/`。改成 `"/"` 则直接访问 `http://localhost:59002/`。
 
@@ -88,34 +87,36 @@ DownloadedNovels.bytes       # 旧格式保持不变
 
 ### 计算方式
 
-1. **初始值**：所有作者从 `illust.initialIntervalMs`（默认 2 天）与
-   `novel.initialIntervalMs`（默认 2 天）开始。首轮同步只建立基线，不调整间隔——
-   避免"补全整个历史库"被误判成超高产。
-2. **活跃度**：以两次检查之间实际新增作品数 / 经过天数计算观测速率，用 EMA 平滑
-   （`smoothing` 越大越灵敏）。
+1. **初始值**：所有作者从 `illust.initialIntervalMs` 与 `novel.initialIntervalMs`（默认均为 2 天）开始。
+   首轮同步只建立基线，不调整间隔，避免「补全整个历史库」被误判为高活跃。
+2. **活跃度**：两次检查之间实际新增作品数 / 经过天数，用 EMA 平滑（`smoothing` 越大越灵敏）。
 3. **作品量因子**：作品总数按对数刻度映射（1 件≈0.15，100 件≈1.0），
-   作品多的作者允许更短间隔，作品极少且不更新的作者会逐步拉长到 `maxIntervalMs`。
-4. **空转膨胀**：连续无新增时基础间隔按 `staleGrowth` 逐次膨胀，一旦有新作品立刻重置。
+   作品多则允许更短间隔；作品极少且不更新的作者会逐步拉长到 `maxIntervalMs`。
+4. **空转膨胀**：连续无新增时基础间隔按 `staleGrowth` 逐次膨胀，有新作品后立即重置。
 5. **优先级**：`interval = base × (1 - priorityInfluence × priority/10)`。
    例如 `priorityInfluence=0.6` 时，10 级优先级的间隔是 0 级的 40%。
-6. **小说内容变更**：除新增小说外，已有小说 `content` 的 SHA256 变化也计入活跃度，
-   权重为 `contentChangeWeight`（默认 2 倍）。变更有独立记录，作品页会标记"内容更新"。
-   点赞/收藏/浏览数等元数据变化不计入更新。
+6. **小说内容变更**：除新增小说外，已有小说正文的 SHA256 变化也计入活跃度，
+   权重为 `contentChangeWeight`（默认 2 倍）。点赞/收藏/浏览数等元数据变化不计入更新。
 
-所有间隔单位都是**毫秒**，内部用 `double` 计算并存盘，避免整数截断漂移。
-上下限、初始值、权重全部可在 `Settings.json` 调整。
+所有间隔单位均为**毫秒**，内部用 `double` 计算并存盘，避免整数截断漂移。
+上下限、初始值、权重均可在 `Settings.json` 调整。
+
+### 任务合并
+
+`taskMergeWindowMs`（默认 600000，即 10 分钟）定义合并窗口：
+当最早的任务到期时，会把该时刻之后 N 毫秒内即将到期的任务一并纳入本次运行，
+避免「多个任务挨得很近但不同时」导致频繁启动、每次只跑一两个作者。
+设为 0 表示关闭合并，恢复「到期即跑」。
 
 ### 404 自动清理
 
 连续 `profile404Threshold`（默认 3）次访问作者 profile 返回 404 后，作者会从
 `Authors.json` 与 `SyncDatabase.json` 中移除（本地已下载文件不删除）。
 
-两点实现细节：
-
-- 封禁/注销账号的 `profile/all` 仍是 200，只有 `?full=1` 返回 404，
-  因此两个接口的 404 都会计入同一个计数。
+- 封禁/注销账号的 `profile/all` 仍可能返回 200，只有 `?full=1` 返回 404，
+  因此两个接口的 404 都计入同一计数。
 - 失败后的重试间隔由 `failureRetryMs`（默认 10 分钟）控制，与正常更新间隔无关，
-  保证连续 3 次判定能在约半小时内完成，而不是被拉长到数十天。
+  保证连续 3 次判定能在合理时间内完成。
 
 ---
 
@@ -172,37 +173,74 @@ DownloadedNovels.bytes       # 旧格式保持不变
 
 | 路径 | 说明 |
 | --- | --- |
-| `/` | 状态面板：空闲/同步/下载、累计与本次统计、72 小时速度折线、前后各 14 天智能计划、最近日志 |
-| `/artworks` | 作品时间轴，按天翻页；详情 / 瀑布流两种视图；可按图片/小说筛选；预览图直接读本地原图 |
-| `/artwork?kind=illust&id=123` | 单作品页，仿 Pixiv 风格；图片可缩放拖动，小说提供纯文本阅读 |
-| `/admin` | 管理员面板：密码登录、作者增删改、优先级调整、立即同步 |
+| `/` | 状态面板：运行状态、累计/本次统计、72 小时速度折线、60 秒实时吞吐、智能计划、最近日志 |
+| `/artworks` | 作品时间轴，按天切换；详情 / 瀑布流两种视图；按图片/小说筛选 |
+| `/artwork?kind=illust&id=123` | 单作品页：图片缩放拖动、小说阅读、小说封面、动图播放、原始 JSON |
+| `/admin` | 管理员面板：登录、作者增删改、优先级、立即同步、分页/排序/搜索 |
 
-`Authors.json` 中的作者名**只由作者本人决定**：添加作者时不需要填写名字，
-同步首次拉取 profile 后自动填入，作者改名后下一次成功同步会自动更新。
-管理页不提供手动改名入口，避免“管理员自定义名”与“作者真实改名”冲突。
+### 管理页
 
-计划图里点击作者名会弹出**作者资料浮窗**（头像、背景、简介、作品统计），
-数据来自公开接口 `GET /pixiv/api/authors/{userId}`，不需要管理员权限，
-不会跳转到管理页。
+- 作者名**只由作者本人决定**：添加时无需填写，首次同步从 profile 自动填入，改名后自动更新。
+- 作者列表每页 20 位，可一键展开全部。
+- 支持按名称、ID、下次更新时间、优先级排序；再次点击同一按钮切换正/倒序。
+- 支持按作者名或用户 ID 搜索。
 
-- R18 判定：`xRestrict == 1`；R18G：`xRestrict == 2` 或标签命中 `r-18g/guro/ryona`。
-  R18 点击遮罩显示，R18G 需要额外一次确认弹窗。
-- 作品页提供「显示所有」按钮：确认后一键解除本页 **R-18** 遮罩，R-18G 仍需逐条确认。
-- 作品页顶部的「图片 / 小说」按钮用于按类别筛选：默认两者都开启，
-  可切换为仅图片、仅小说、都显示或都不显示（都不显示时为空白页，属预期行为）。
-  该筛选状态不持久化。
-  该状态不持久化，刷新或重新进入页面即失效。
-- 动图（ugoira）：后端只保存原始 zip 与 metadata；前端在浏览器内解压 zip，
-  按 metadata 的帧顺序与延时逐帧播放，无需服务端转码。
-- 作品类型以 API 的 `illustType` 为准（0 插画 / 1 漫画 / 2 动图），
-  不再用 URL 特征猜测。
+### 作品页
+
+- R18 判定：`xRestrict == 1`；R18G：`xRestrict == 2` 或标签命中 `r-18g / guro / ryona`。
+  R18 点击遮罩即可显示，R18G 需要额外确认。
+- 「显示所有」按钮可一键解除当前页的 **R-18** 遮罩；R18G 仍需逐条确认。
+- 「图片 / 小说」筛选默认同时开启，可任意组合；筛选状态不持久化，刷新后恢复。
+- 图片与小说封面共用同一查看器：拖拽平移、滚轮缩放、双击复位、键盘缩放/关闭。
+- 原始 JSON 默认展开显示，不提供折叠/展开交互。
+- 动图（ugoira）：后端只保存原始 zip 与 metadata，前端在浏览器内解压并按帧延时播放。
+- 作品类型以 API 的 `illustType` 为准（0 插画 / 1 漫画 / 2 动图）。
 - 作品页数据只来自 `updates/{date}.json`，访问时不扫描磁盘上的作品 JSON。
 - 登录成功后使用 HttpOnly Cookie 保存短期会话令牌。
 
-### 实时通道（WebSocket）
+### 智能计划图
 
-状态、流量、日志、更新日期这类高频数据**只走 WebSocket**，不提供 REST 版本；
-REST 仅保留资源型接口（作品列表、作品详情、本地图片/JSON、管理操作）。
+- 每位作者一条泳道，时间轴覆盖**过去 14 天 + 未来 14 天**，「今天」红线居中。
+- 超过 20 位作者时分页；可点「显示所有」一次展开全部，再点折叠回分页。
+- **描点而非估算长度**：每个任务时刻画成一个小方块。
+  - 图片 = 蓝色，小说 = 绿色，两者同时到期 = 青紫合成色。
+  - 过去 14 天的点来自 `SyncDatabase.json` 中真实执行过的任务记录（半透明）。
+  - 未来 14 天的点按 `nextDueAtMs` 与当前间隔推算（实心）。
+- 时间轴区域可用鼠标滚轮横向平移，作者列固定不动，不显示滚动条。
+- 点击作者名弹出作者资料浮窗（头像、背景、简介、作品统计），
+  数据来自公开接口 `GET /pixiv/api/authors?userId={userId}`，不需要管理员权限。
+
+### 速度图
+
+- 后端按分钟累计增量字节，历史覆盖**最近 72 小时**。
+- 前端把数据压到画布像素宽度后绘制折线，保留每组峰值。
+- 交互：滚轮缩放（10 分钟～72 小时）、拖拽平移、悬停十字线与浮窗、双击复位。
+- 页面实时速度取最近 **2 秒**的滑动窗口，不做 60 秒平均。
+- 实时吞吐折线保留最近 **30** 个采样点（约 60 秒）。
+
+---
+
+## HTTP API
+
+所有接口统一使用查询参数传递标识，不在路径中携带 kind / workId / userId。
+实时状态、流量、日志、更新日期只走 WebSocket，不提供 REST 版本。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /pixiv/api/artworks?date=YYYY-MM-DD` | 某天的作品列表；缺省返回最近一天 |
+| `GET /pixiv/api/artwork?kind=illust&id=123` | 作品详情 |
+| `GET /pixiv/api/authors?userId=123` | 公开作者资料 |
+| `GET /pixiv/api/file?p=相对路径` | 原图 / 原始 JSON / 动图 zip / 小说封面等本地文件 |
+| `GET/HEAD /pixiv/api/download?kind=illust&id=123` | 整部作品 ZIP 下载 |
+| `POST /pixiv/api/admin/login` | 管理员登录 |
+| `POST /pixiv/api/admin/logout` | 管理员退出 |
+| `GET /pixiv/api/admin/session` | 当前会话状态 |
+| `GET/POST /pixiv/api/admin/authors` | 作者列表 / 添加作者 |
+| `PATCH/DELETE /pixiv/api/admin/authors?userId=123` | 修改 / 删除作者 |
+| `POST /pixiv/api/admin/run?userId=123&lane=illust` | 立即同步；省略 `userId` 时触发全局同步 |
+| `GET /pixiv/api/admin/settings` | 只读运行配置 |
+
+### 实时通道（WebSocket）
 
 帧格式（全部小端序）：
 
@@ -219,48 +257,22 @@ REST 仅保留资源型接口（作品列表、作品详情、本地图片/JSON�
 | --- | --- | --- |
 | `0x0001/0x8001` | C→S / S→C | 请求 / 返回状态与计划页 |
 | `0x0002/0x8002` | C→S / S→C | 请求 / 返回流量桶 |
-| `0x0003/0x8003` | C→S / S→C | 请求 / 返回日志（payload = take） |
+| `0x0003/0x8003` | C→S / S→C | 请求 / 返回日志（首次 take 条，之后仅新增） |
 | `0x0004/0x8004` | C→S / S→C | 请求 / 返回更新日期列表 |
 | `0x0005/0x8005` | C→S / S→C | 心跳 |
 | `0x0006/0x8006` | C→S / S→C | 握手（payload[0] 为能力位，bit0 = deflate） |
 
-服务端每 1.5 秒推送一次状态，每 4.5 秒推送一次流量。
+- 状态每 1.5 秒检查一次，流量每 4.5 秒检查一次。
+- 推送按**连接**做增量：只发送变化的字段、流量桶或新增日志。
+- 没有任何变化时**完全不发送数据包**（连空 JSON 也不发）。
+- 日志首次返回最近 N 条，之后只返回序号更大的新增条目；前端按序号去重并只保留最近 200 条。
+- 计划泳道只在排期变化时重传。
 
-### 连接复用
-
-前端是多页结构，但 WebSocket 建在 **SharedWorker**（`assets/ws-worker.js`）里：
-页面切换或刷新时连接不重建，最后一个页面离开后额外保活 30 秒覆盖切页空档。
-浏览器不支持时会自动回退为页内直连。
-
-### 智能计划图
-
-- 每位作者一条泳道，时间轴覆盖**过去 14 天 + 未来 14 天**，“今天”红线居中。
-- 超过 20 位作者时分页；可点「显示所有」一次展开全部，再点折叠回分页。
-- **描点而非估算长度**：每个任务时刻画成一个小方块。
-  - 图片 = 蓝色，小说 = 绿色，两者同时到期 = 青紫合成色（合成一个点，不并排）。
-  - **过去 14 天**的点来自 `SyncDatabase.json` 中真实执行过的任务记录（半透明）。
-  - **未来 14 天**的点按 `NextDueAtMs` 与当前间隔推算（实心）。
-- 时间轴区域可用鼠标滚轮横向平移，作者列固定不动，不显示滚动条。
-
-### 速度图
-
-后端按分钟累计增量字节数；前端把它压到画布像素宽度后绘制折线，
-保留每组的峰值，兼顾长时段与高精度。历史覆盖**最近 72 小时**。
-
-页面显示的实时速度是**瞬时值**（最近 1 秒的滑动窗口），不做 60 秒平均，
-因此读数与实际吞吐一致，不会因空闲间隔被稀释。
-
-交互（全部在前端完成）：
-
-- **滚轮缩放**：10 分钟 ～ 72 小时，以鼠标位置为锚点，可对着某个时段持续放大；
-- **拖拽平移**：按住左键左右拖动浏览历史，向右拖动回看更早的数据；
-- **悬停**：竖线 + 数值浮窗，显示该时刻的时间与带宽；
-- **双击复位**：回到最近 72 小时并贴紧最新数据；
-- 卡片副标题实时显示当前窗口的绝对时间段（如 `23:20 – 01:55 · 2.6 小时`）。
+WebSocket 由页面直接建立，页面切换/关闭时连接随之关闭，不做后台保活。
 
 ---
 
-## 相对 FPBD 的修复
+## 相对 FPBD 的关键修复
 
 | 问题 | 处理 |
 | --- | --- |
@@ -321,10 +333,27 @@ dotnet build
 # 单文件发布（win-x64，依赖系统运行时）
 dotnet publish -c Release
 # 产物在 bin\Release\net10.0\win-x64\publish\
+
+# 可选：安装前端压缩依赖
+npm install
+
+# 一键发布 + 打包 GitHub Release
+.\publish.ps1
+# 跳过前端压缩
+.\publish.ps1 -NoMinify
 ```
 
-发布目录会包含 `wwwroot/`、`favicon.ico`、`Settings.sample.json` 与 `tools/`。
-`Program.cs` 以 exe 所在目录为工作目录与数据目录，可直接整体拷贝分发。
+`publish.ps1` 会读取 csproj 版本号，发布到 `bin\Release\dist\PixivArtworkSync\`，
+并生成 `bin\Release\dist\PixivArtworkSync-v{version}-win-x64.zip`。
+压缩包结构与历史 GitHub Release 一致：顶层为 `PixivArtworkSync/`，包含
+`PixivArtworkSync.exe`、`LICENSE`、`README.md`、`Settings.sample.json`、`tools/` 与 `wwwroot/`。
+
+前端压缩使用项目本地、全局或 `node_modules/.bin` 中的 `esbuild` 与 `html-minifier-terser`：
+
+- `esbuild` 压缩 JS、CSS 与页面内联模块脚本；
+- `html-minifier-terser` 压缩 HTML 空白、注释与属性；
+- 工具缺失时直接跳过并提示，**不会自动安装**；
+- 压缩只作用于发布暂存目录，源码 `wwwroot/` 不会被覆盖。
 
 ### JSON 兼容性
 
@@ -336,7 +365,7 @@ new JsonSerializerOptions { WriteIndented = true }   // 默认转义器、无驼
 
 这是刻意保留的：作品 JSON 用全文件 SHA256 判断是否需要归档备份，
 任何序列化差异都会让未改动的文件被重复归档进 `.backup.zip`。
-（小说是否"更新"不看 JSON，而是看正文 TXT 的 SHA256。）
+小说是否「更新」不看 JSON，而是看正文 TXT 的 SHA256。
 
 ### PAS 自身文件的格式
 
@@ -344,31 +373,15 @@ new JsonSerializerOptions { WriteIndented = true }   // 默认转义器、无驼
 全部使用**单行紧凑 JSON**（`WriteIndented = false`），以节约空间。
 
 它们不参与任何哈希比对，因此可以安全地改写格式；
-而作品目录内的 JSON（`profile.json` 等）必须保持上面的缩进格式。
-
-
-
-
-
-### 任务合并
-
-单个任务到期后如果立刻运行，很容易出现“多次启动、每次只处理一两个作者”的碎片化情况，
-因为多数任务的到期时间挨得很近但并不同时。
-
-`taskMergeWindowMs`（默认 600000，即 10 分钟）定义了合并窗口：
-当有任务到期时，会顺带把该时刻之后 N 毫秒内即将到期的任务一并纳入本次运行。
-设为 0 表示关闭合并，恢复“到期即跑”。
+作品目录内的 JSON（`profile.json` 等）必须保持上面的缩进格式。
 
 ### 作品 ZIP 下载
 
 作品页（详情视图与瀑布流）提供下载按钮，可把整部作品打包为 ZIP：
 
 - **Store 模式**（不压缩），避免对大图做无意义的 CPU 压缩；
-- **流式构建**：总长度在读取文件头时预先算出，数据直接从磁盘写入响应，不落任何临时文件；
-- **支持断点续传**：返回 `Accept-Ranges: bytes` 与 `Content-Length`，支持单段 `Range` 请求，
-  浏览器可显示进度、中断后可续传。
-
-打包内容：
+- **流式构建**：总长度预先算出，数据直接从磁盘写入响应，不落临时文件；
+- **支持断点续传**：返回 `Accept-Ranges: bytes` 与 `Content-Length`，支持单段 `Range`。
 
 | 类型 | 包含文件 |
 | --- | --- |
@@ -376,10 +389,8 @@ new JsonSerializerOptions { WriteIndented = true }   // 默认转义器、无驼
 | 动图 | `{id}_idx.json` + `{id}_ugoira.json` + 动画 zip |
 | 小说 | `{id}_idx.json` + `{id}.txt` + `{id}_cover.jpg` |
 
-接口：`GET /pixiv/api/download/{kind}/{workId}`
+接口：`GET /pixiv/api/download?kind={kind}&id={workId}`
 
 ### 小说体积统计
 
 `updates/{date}.json` 中小说条目的 `bytes` 以正文 TXT 的文件长度为准（封面图不计入）。
-
-

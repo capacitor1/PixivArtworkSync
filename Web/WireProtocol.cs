@@ -40,7 +40,7 @@ public static class WireProtocol
 
     public const byte CapDeflate = 1 << 0;
 
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    public static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         WriteIndented = false,
     };
@@ -48,7 +48,7 @@ public static class WireProtocol
     /// <summary>构造一帧。payload 会被序列化并按需压缩。</summary>
     public static byte[] BuildFrame<T>(ushort cmdId, T payload, bool allowDeflate)
     {
-        var json = JsonSerializer.SerializeToUtf8Bytes(payload, Json);
+        var json = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
 
         byte codec = CodecPlain;
         byte[] body = json;

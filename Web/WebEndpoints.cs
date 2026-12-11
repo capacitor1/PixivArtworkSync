@@ -39,16 +39,19 @@ public static class WebEndpoints
                 .OrderByDescending(i => i.DownloadedAtMs)
                 .Select(i => new ArtworkCardDto(
                     i.WorkId, i.Kind, i.AuthorId, i.AuthorName, i.Title, i.PageCount, i.XRestrict,
-                    MediaUrl(i.PreviewPath, basePath),
+                    FileUrl(i.PreviewPath, basePath),
                     i.Bytes, i.Changed, i.DownloadedAtMs, i.Tags, i.Width, i.Height))
                 .ToList();
 
             return Results.Ok(new { date = target, items });
         });
 
-        api.MapGet("/artworks/{kind}/{workId}", (string kind, string workId, AppData data) =>
+        api.MapGet("/artwork", (string? kind, string? id, AppData data) =>
         {
-            var item = data.FindWork(kind, workId);
+            if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(id))
+                return Results.BadRequest(new { error = "missing_params" });
+
+            var item = data.FindWork(kind, id);
             if (item is null) return Results.NotFound(new { error = "not_found" });
 
             var isNovel = kind == Constants.KindNovel;
@@ -59,14 +62,14 @@ public static class WebEndpoints
             return Results.Ok(new ArtworkDetailDto(
                 item.WorkId, item.Kind, item.AuthorId, item.AuthorName, item.XRestrict, item.Title, item.PageCount,
                 item.DownloadedAtMs, item.Changed, item.Tags, pages, novel?.Text,
-                MediaUrl(item.CoverPath, basePath),
-                JsonUrl(item.JsonPath, basePath),
+                FileUrl(item.CoverPath, basePath),
+                FileUrl(item.JsonPath, basePath),
                 novel, ugoira));
         });
 
         // 作者主页（公开接口）：从本地已保存的 profile.json / list.json 读取，
         // 不含优先级、备注等管理字段，也不暴露任何管理入口。
-        api.MapGet("/authors/{userId}", (string userId, AppData data) =>
+        api.MapGet("/authors", (string? userId, AppData data) =>
         {
             if (!uint.TryParse(userId, out var uid)) return Results.BadRequest(new { error = "invalid_id" });
 
@@ -77,10 +80,13 @@ public static class WebEndpoints
         });
 
         // 下载整部作品为 ZIP（Store 模式，流式构建，支持 Range 断点续传）。
-        api.MapMethods("/download/{kind}/{workId}", ["GET", "HEAD"],
-            async Task<IResult> (string kind, string workId, HttpContext ctx, AppData data) =>
+        api.MapMethods("/download", ["GET", "HEAD"],
+            async Task<IResult> (string? kind, string? id, HttpContext ctx, AppData data) =>
         {
-            var item = data.FindWork(kind, workId);
+            if (string.IsNullOrWhiteSpace(kind) || string.IsNullOrWhiteSpace(id))
+                return Results.BadRequest(new { error = "missing_params" });
+
+            var item = data.FindWork(kind, id);
             if (item is null) return Results.NotFound(new { error = "not_found" });
 
             var builder = new ZipStreamBuilder();
@@ -98,20 +104,13 @@ public static class WebEndpoints
             return await ZipResults.WriteAsync(ctx, builder, total, fileName);
         });
 
-        // 本地原图。使用查询参数避免 %2F 被路由解码导致的越界问题。
-        api.MapGet("/media", (string? p, AppData data) =>
+        // 本地文件（原图 / 原装 JSON / 动图 zip / 小说封面等）。
+        // 使用查询参数避免 %2F 被路由解码导致的越界问题。
+        api.MapGet("/file", (string? p, AppData data) =>
         {
             var full = SafeResolve(data.SaveBasePath, p);
             if (full is null || !File.Exists(full)) return Results.NotFound();
             return Results.File(full, ContentTypeFor(full), enableRangeProcessing: true);
-        });
-
-        // 原装 JSON（未修改），供详情页展示。
-        api.MapGet("/json", (string? p, AppData data) =>
-        {
-            var full = SafeResolve(data.SaveBasePath, p);
-            if (full is null || !File.Exists(full)) return Results.NotFound();
-            return Results.File(full, "application/json; charset=utf-8", enableRangeProcessing: true);
         });
 
         // ---------------------------------------------------------------- admin auth
@@ -205,7 +204,7 @@ public static class WebEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        admin.MapPatch("/authors/{userId}", (string userId, AppData data, Scheduler scheduler,
+        admin.MapPatch("/authors", (string? userId, AppData data, Scheduler scheduler,
             [FromBody] AuthorPatchRequest req) =>
         {
             if (!uint.TryParse(userId, out var uid)) return Results.BadRequest(new { error = "invalid_id" });
@@ -229,7 +228,7 @@ public static class WebEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        admin.MapDelete("/authors/{userId}", (string userId, AppData data) =>
+        admin.MapDelete("/authors", (string? userId, AppData data) =>
         {
             if (!uint.TryParse(userId, out var uid)) return Results.BadRequest(new { error = "invalid_id" });
             if (!data.RemoveAuthor(uid)) return Results.NotFound(new { error = "not_found" });
@@ -237,19 +236,19 @@ public static class WebEndpoints
             return Results.Ok(new { ok = true });
         });
 
-        admin.MapPost("/authors/{userId}/run", (string userId, string? lane, AppData data,
-            Orchestrator orchestrator) =>
+        // userId 缺省时触发全局同步；指定 userId 时只排队该作者的某个通道。
+        admin.MapPost("/run", (string? userId, string? lane, AppData data, Orchestrator orchestrator) =>
         {
+            if (string.IsNullOrWhiteSpace(userId))
+            {
+                orchestrator.RequestRun();
+                return Results.Ok(new { ok = true });
+            }
+
             if (!uint.TryParse(userId, out var uid)) return Results.BadRequest(new { error = "invalid_id" });
             if (data.GetAuthor(uid) is null) return Results.NotFound(new { error = "not_found" });
             var l = lane == Constants.LaneNovel ? Constants.LaneNovel : Constants.LaneIllust;
             data.EnqueueManual(uid, l);
-            orchestrator.RequestRun();
-            return Results.Ok(new { ok = true });
-        });
-
-        admin.MapPost("/run", (Orchestrator orchestrator) =>
-        {
             orchestrator.RequestRun();
             return Results.Ok(new { ok = true });
         });
@@ -300,11 +299,8 @@ public static class WebEndpoints
         return Results.File(physical, "text/html; charset=utf-8");
     }
 
-    private static string? MediaUrl(string? relative, string basePath = "/")
-        => string.IsNullOrEmpty(relative) ? null : JoinPath(basePath, "api/media") + "?p=" + Uri.EscapeDataString(relative);
-
-    private static string? JsonUrl(string? relative, string basePath = "/")
-        => string.IsNullOrEmpty(relative) ? null : JoinPath(basePath, "api/json") + "?p=" + Uri.EscapeDataString(relative);
+    private static string? FileUrl(string? relative, string basePath = "/")
+        => string.IsNullOrEmpty(relative) ? null : JoinPath(basePath, "api/file") + "?p=" + Uri.EscapeDataString(relative);
 
     private static LaneDto ToLane(LaneState l) => new(
         Math.Round(l.IntervalMs, 2), Math.Round(l.BaseIntervalMs, 2), l.NextDueAtMs, l.LastRunAtMs,
@@ -423,7 +419,7 @@ public static class WebEndpoints
             if (!string.IsNullOrEmpty(item.PreviewPath))
             {
                 var rel = item.PreviewPath.Replace('\\', '/');
-                pages.Add(new ArtworkPageDto(0, MediaUrl(rel, basePath)!, Path.GetFileName(rel)));
+                pages.Add(new ArtworkPageDto(0, FileUrl(rel, basePath)!, Path.GetFileName(rel)));
             }
             return pages;
         }
@@ -432,7 +428,7 @@ public static class WebEndpoints
         foreach (var file in candidates)
         {
             var rel = Path.GetRelativePath(data.SaveBasePath, file).Replace('\\', '/');
-            pages.Add(new ArtworkPageDto(index++, MediaUrl(rel, basePath)!, Path.GetFileName(file)));
+            pages.Add(new ArtworkPageDto(index++, FileUrl(rel, basePath)!, Path.GetFileName(file)));
         }
 
         return pages;
@@ -481,7 +477,7 @@ public static class WebEndpoints
 
         var zipRel = Path.GetRelativePath(data.SaveBasePath, zipPath).Replace('\\', '/');
         return new UgoiraInfoDto(
-            MediaUrl(zipRel, basePath)!,
+            FileUrl(zipRel, basePath)!,
             frames,
             item.Width,
             item.Height,
@@ -591,11 +587,11 @@ public static class WebEndpoints
 
         // 头像与背景图在同步时已落盘为 avatar.png / bg.png，优先用本地文件。
         var avatarLocal = folder is not null && File.Exists(Path.Combine(folder, "avatar.png"))
-            ? MediaUrl(Path.GetRelativePath(root, Path.Combine(folder, "avatar.png")).Replace('\\', '/'), basePath)
+            ? FileUrl(Path.GetRelativePath(root, Path.Combine(folder, "avatar.png")).Replace('\\', '/'), basePath)
             : null;
 
         var bgLocal = folder is not null && File.Exists(Path.Combine(folder, "bg.png"))
-            ? MediaUrl(Path.GetRelativePath(root, Path.Combine(folder, "bg.png")).Replace('\\', '/'), basePath)
+            ? FileUrl(Path.GetRelativePath(root, Path.Combine(folder, "bg.png")).Replace('\\', '/'), basePath)
             : null;
 
         return new AuthorProfileDto(

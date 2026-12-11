@@ -3,7 +3,7 @@
  * 因此使用相对 URL 即可自动适配可配置的子目录（如 /pixiv/）。
  */
 
-import { getSharedSocket, Cmd } from './live.js';
+import { getLiveSocket, Cmd } from './live.js';
 
 export const api = {
   async get(path) {
@@ -258,8 +258,8 @@ export function renderTopbar(active) {
         el('span', { id: 'status-pill' }, '连接中…'))));
   document.body.prepend(bar);
 
-  // 顶部状态栏复用共享 WebSocket，不再单独轮询 REST。
-  const sock = getSharedSocket();
+  // 顶部状态栏复用页面级的实时连接，不再单独轮询 REST。
+  const sock = getLiveSocket();
   let seen = false;
 
   sock.on(Cmd.StatusResponse, s => {

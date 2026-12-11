@@ -7,17 +7,17 @@ namespace PixivArtworkSync.Web;
 /// <summary>REST 与 WebSocket 共用的数据构建逻辑，避免两套 DTO 漂移。</summary>
 public static class LivePayloads
 {
-    public static (StatusDto Status, int TotalLanes) BuildStatus(IServiceProvider sp, int page, int pageSize)
+    private static readonly object PlanGate = new();
+    private static List<PlanLane>? _planCache;
+    private static long _planCacheAt;
+
+    public static StatusDto BuildStatus(IServiceProvider sp, int page, int pageSize)
     {
         var stats = sp.GetRequiredService<StatsService>();
         var scheduler = sp.GetRequiredService<Scheduler>();
         var data = sp.GetRequiredService<AppData>();
 
-        var authors = data.SnapshotAuthors();
-        var db = data.SnapshotDatabase();
-
-        var lanes = scheduler.BuildPlanLanes(authors.Select(a =>
-            (a, db.Authors.TryGetValue(a.UserId, out var s) ? s : new AuthorSyncState { UserId = a.UserId })));
+        var lanes = CachedPlan(scheduler, data);
 
         // pageSize <= 0 表示“显示所有”；否则按指定大小分页。
         var showAll = pageSize <= 0;
@@ -37,28 +37,51 @@ public static class LivePayloads
             snap.Activity, snap.StatusText, snap.CurrentAuthor, snap.CurrentLane,
             snap.TotalAuthors, snap.DoneAuthors, snap.RunBytes, snap.RunFiles, snap.RunWorks, snap.RunApiCalls,
             snap.RecentBytesPerSec, snap.RecentFilesPerSec, snap.RecentWorksPerSec,
-            snap.TotalIllusts, snap.TotalNovels, snap.UptimeMs, snap.StartedAtMs, snap.UpdatedAtMs,
+            snap.TotalIllusts, snap.TotalNovels, snap.StartedAtMs, snap.UpdatedAtMs,
             snap.SpeedSeries,
-            new ScheduleDto(Scheduler.Now, pageLanes, lanes.Count, pageNo, size, totalPages));
+            new ScheduleDto(pageLanes, lanes.Count, pageNo, size, totalPages));
 
-        return (status, lanes.Count);
+        return status;
     }
 
-    public static TrafficDto BuildTraffic(IServiceProvider sp)
+    /// <summary>计划泳道构建较贵，多个连接/分页请求共享 1 秒缓存。</summary>
+    private static List<PlanLane> CachedPlan(Scheduler scheduler, AppData data)
+    {
+        var now = Scheduler.Now;
+        lock (PlanGate)
+        {
+            if (_planCache is not null && now - _planCacheAt < 1000) return _planCache;
+
+            var authors = data.SnapshotAuthors();
+            var states = data.SnapshotSyncStates();
+            _planCache = scheduler.BuildPlanLanes(authors.Select(a =>
+                (a, states.TryGetValue(a.UserId, out var s) ? s : new AuthorSyncState { UserId = a.UserId })));
+            _planCacheAt = now;
+            return _planCache;
+        }
+    }
+
+    public static List<TrafficBucketDto> BuildTraffic(IServiceProvider sp)
     {
         var data = sp.GetRequiredService<AppData>();
-        var db = data.SnapshotDatabase();
-        var minutes = db.Traffic.Minutes.Select(b => new TrafficBucketDto(b.StartMs, b.Bytes, b.Files, b.Works)).ToList();
-        var hours = db.Traffic.Hours.Select(b => new TrafficBucketDto(b.StartMs, b.Bytes, b.Files, b.Works)).ToList();
-        return new TrafficDto(Scheduler.Now, minutes, hours);
+        return data.ReadDatabase(db => db.Traffic.Minutes.Select(ToBucketDto).ToList());
     }
 
-    public static List<object> BuildLogs(IServiceProvider sp, int take)
+    private static TrafficBucketDto ToBucketDto(TrafficBucket b) => new(b.StartMs, b.Bytes, b.Files, b.Works);
+
+    public static List<LogDto> BuildLogs(IServiceProvider sp, int take)
     {
         var log = sp.GetRequiredService<LogService>();
-        return [.. log.Snapshot(Math.Clamp(take, 1, 1000))
-            .Select(e => (object)new { atMs = e.AtMs, level = e.Level, category = e.Category, message = e.Message })];
+        return [.. log.Snapshot(Math.Clamp(take, 1, 1000)).Select(ToLogDto)];
     }
+
+    public static List<LogDto> BuildLogsAfter(IServiceProvider sp, long cursor)
+    {
+        var log = sp.GetRequiredService<LogService>();
+        return [.. log.SnapshotAfter(cursor).Select(ToLogDto)];
+    }
+
+    private static LogDto ToLogDto(LogEntry e) => new(e.Sequence, e.AtMs, e.Level, e.Category, e.Message);
 
     public static List<DaySummaryDto> BuildDays(IServiceProvider sp)
     {

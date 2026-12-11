@@ -381,6 +381,17 @@ public sealed class AppData
         lock (DatabaseLock) return read(_db);
     }
 
+    /// <summary>只复制调度状态，不复制流量桶，供计划图等高频读取使用。</summary>
+    public Dictionary<uint, AuthorSyncState> SnapshotSyncStates()
+    {
+        lock (DatabaseLock)
+        {
+            var copy = new Dictionary<uint, AuthorSyncState>(_db.Authors.Count);
+            foreach (var (id, state) in _db.Authors) copy[id] = CloneState(state);
+            return copy;
+        }
+    }
+
     public AuthorSyncState GetOrCreateSyncState(uint userId)
     {
         lock (DatabaseLock)
@@ -562,29 +573,28 @@ public sealed class AppData
             },
         };
 
-        foreach (var (id, state) in src.Authors)
-        {
-            copy.Authors[id] = new AuthorSyncState
-            {
-                UserId = state.UserId,
-                Name = state.Name,
-                Priority = state.Priority,
-                Profile404Count = state.Profile404Count,
-                LastProfileOkAtMs = state.LastProfileOkAtMs,
-                Illust = CloneLane(state.Illust),
-                Novel = CloneLane(state.Novel),
-                IgnoredIllusts = [.. state.IgnoredIllusts],
-                NovelHashes = new Dictionary<string, string>(state.NovelHashes),
-                History = [.. state.History.Select(h => new TaskRecord
-                {
-                    AtMs = h.AtMs,
-                    Lanes = [.. h.Lanes],
-                })],
-            };
-        }
+        foreach (var (id, state) in src.Authors) copy.Authors[id] = CloneState(state);
 
         return copy;
     }
+
+    private static AuthorSyncState CloneState(AuthorSyncState state) => new()
+    {
+        UserId = state.UserId,
+        Name = state.Name,
+        Priority = state.Priority,
+        Profile404Count = state.Profile404Count,
+        LastProfileOkAtMs = state.LastProfileOkAtMs,
+        Illust = CloneLane(state.Illust),
+        Novel = CloneLane(state.Novel),
+        IgnoredIllusts = [.. state.IgnoredIllusts],
+        NovelHashes = new Dictionary<string, string>(state.NovelHashes),
+        History = [.. state.History.Select(h => new TaskRecord
+        {
+            AtMs = h.AtMs,
+            Lanes = [.. h.Lanes],
+        })],
+    };
 
     private static LaneState CloneLane(LaneState l) => new()
     {

@@ -16,8 +16,6 @@
   .reader-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
   .reader-font { font-size: 15px; }
   .novel-text { font-size: 15px; line-height: 2; }
-  details > summary { list-style: none; }
-  details > summary::-webkit-details-marker { display: none; }
 </style>
 </head>
 <body>
@@ -56,10 +54,10 @@
             <button class="btn primary" id="download-zip" style="width:100%">下载作品（ZIP）</button>
           </div>
 
-          <details style="margin-top:14px">
-            <summary class="small muted" style="cursor:pointer">原始 JSON（未经修改）</summary>
-            <div class="jsonbox" id="jsonbox">加载中…</div>
-          </details>
+          <div style="margin-top:14px">
+            <div class="small muted">原始 JSON（未经修改）</div>
+            <div class="jsonbox" id="jsonbox" style="margin-top:6px">加载中…</div>
+          </div>
         </div>
       </aside>
     </div>
@@ -87,7 +85,7 @@ let fontSize = Number(localStorage.getItem('pas.readerFont') || 15);
 
 async function load() {
   try {
-    data = await api.get(`api/artworks/${encodeURIComponent(kind)}/${encodeURIComponent(workId)}`);
+    data = await api.get(`api/artwork?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(workId)}`);
   } catch (e) {
     $('loading').textContent = e.status === 404 ? '找不到这个作品' : '加载失败';
     return;
@@ -226,6 +224,7 @@ const lb = {
   root: null,
   img: null,
   stage: null,
+  images: [],
   scale: 1,
   tx: 0,
   ty: 0,
@@ -235,24 +234,29 @@ const lb = {
   startTx: 0,
   startTy: 0,
   index: 0,
+  cleanup: null,
 };
 
-function openLightbox(index) {
+/** 通用图片查看器：插画分页与小说封面共用同一套拖拽 / 滚轮缩放。 */
+function openLightbox(index, images = data.pages, title = data.title || workId) {
   if (lb.root) return;
   lb.index = index;
+  lb.images = images || [];
   lb.scale = 1;
   lb.tx = 0;
   lb.ty = 0;
 
   const stage = el('div', { class: 'lb-stage' });
-  const img = el('img', { src: data.pages[index].url, alt: '', draggable: 'false' });
+  const img = el('img', { src: lb.images[index].url, alt: '', draggable: 'false' });
   stage.append(img);
 
-  const title = el('span', { style: 'opacity:.8' }, data.title || workId);
-  const counter = el('span', { class: 'small', style: 'opacity:.7' }, `${index + 1} / ${data.pages.length}`);
+  const titleNode = el('span', { style: 'opacity:.8' }, title);
+  const counter = lb.images.length > 1
+    ? el('span', { class: 'small', style: 'opacity:.7' }, `${index + 1} / ${lb.images.length}`)
+    : null;
 
   const bar = el('div', { class: 'lb-bar' },
-    title, el('span', { class: 'spacer' }), counter,
+    titleNode, el('span', { class: 'spacer' }), counter,
     el('button', { class: 'lb-btn', onclick: () => zoomBy(0.8) }, '缩小'),
     el('button', { class: 'lb-btn', onclick: () => { resetView(); } }, '100%'),
     el('button', { class: 'lb-btn', onclick: () => zoomBy(1.25) }, '放大'),
@@ -272,6 +276,8 @@ function openLightbox(index) {
 
 function closeLightbox() {
   if (!lb.root) return;
+  lb.cleanup?.();
+  lb.cleanup = null;
   lb.root.remove();
   lb.root = null;
   lb.img = null;
@@ -363,7 +369,14 @@ function bindLightboxEvents() {
 
   // 键盘：Esc 关闭，左右翻页，+/- 缩放，0 复位
   document.addEventListener('keydown', onLightboxKey);
-  root.addEventListener('remove', () => document.removeEventListener('keydown', onLightboxKey));
+
+  lb.cleanup = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    window.removeEventListener('blur', onUp);
+    document.removeEventListener('keydown', onLightboxKey);
+  };
 }
 
 function onLightboxKey(ev) {
@@ -371,16 +384,16 @@ function onLightboxKey(ev) {
   switch (ev.key) {
     case 'Escape': closeLightbox(); break;
     case 'ArrowLeft':
-      if (data.pages.length > 1) {
-        lb.index = (lb.index - 1 + data.pages.length) % data.pages.length;
-        lb.img.src = data.pages[lb.index].url;
+      if (lb.images.length > 1) {
+        lb.index = (lb.index - 1 + lb.images.length) % lb.images.length;
+        lb.img.src = lb.images[lb.index].url;
         resetView();
       }
       break;
     case 'ArrowRight':
-      if (data.pages.length > 1) {
-        lb.index = (lb.index + 1) % data.pages.length;
-        lb.img.src = data.pages[lb.index].url;
+      if (lb.images.length > 1) {
+        lb.index = (lb.index + 1) % lb.images.length;
+        lb.img.src = lb.images[lb.index].url;
         resetView();
       }
       break;
@@ -560,18 +573,7 @@ function renderNovel() {
 }
 
 function openNovelCover(url) {
-  const root = el('div', { class: 'lightbox' },
-    el('div', { class: 'lb-bar' },
-      el('span', { style: 'opacity:.8' }, data.title || workId),
-      el('span', { class: 'spacer' }),
-      el('button', { class: 'lb-btn', onclick: () => root.remove() }, '关闭')),
-    el('div', { class: 'lb-stage' }, el('img', { src: url, alt: '' })));
-  root.addEventListener('click', ev => { if (ev.target === root || ev.target.classList.contains('lb-stage')) root.remove(); });
-  document.body.append(root);
-  document.body.style.overflow = 'hidden';
-  root.addEventListener('remove', () => { document.body.style.overflow = ''; });
-  const cleanup = () => { document.body.style.overflow = ''; };
-  root.querySelector('.lb-btn').addEventListener('click', cleanup);
+  openLightbox(0, [{ url }], data.title || workId);
 }
 
 $('font-minus').addEventListener('click', () => setFont(fontSize - 1));
@@ -613,7 +615,7 @@ async function loadJson() {
 $('download-zip').addEventListener('click', () => {
   if (!data) return;
 
-  const url = `api/download/${encodeURIComponent(data.kind)}/${encodeURIComponent(data.workId)}`;
+  const url = `api/download?kind=${encodeURIComponent(data.kind)}&id=${encodeURIComponent(data.workId)}`;
   const safeTitle = (data.title || data.workId).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
   const a = document.createElement('a');
   a.href = url;

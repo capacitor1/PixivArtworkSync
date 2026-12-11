@@ -16,13 +16,12 @@ public sealed record StatusDto(
     double RecentWorksPerSec,
     long TotalIllusts,
     long TotalNovels,
-    long UptimeMs,
     long StartedAtMs,
     long UpdatedAtMs,
     double[] SpeedSeries,
     ScheduleDto Schedule);
 
-public sealed record ScheduleDto(long NowMs, List<PlanLaneDto> Lanes, int TotalLanes, int Page, int PageSize, int TotalPages);
+public sealed record ScheduleDto(List<PlanLaneDto> Lanes, int TotalLanes, int Page, int PageSize, int TotalPages);
 
 public sealed record PlanLaneDto(
     uint UserId,
@@ -34,9 +33,15 @@ public sealed record PlanLaneDto(
 
 public sealed record PlanHitDto(long AtMs, string Lane, bool Past);
 
-public sealed record TrafficDto(long NowMs, List<TrafficBucketDto> Minutes, List<TrafficBucketDto> Hours);
+/// <summary>分钟流量增量：full=true 时先清空本地缓存，之后只发送新增或有变化的桶。</summary>
+public sealed record TrafficDeltaDto(bool Full, List<TrafficBucketDto> Minutes);
 
 public sealed record TrafficBucketDto(long StartMs, long Bytes, int Files, int Works);
+
+/// <summary>日志增量：full=true 时替换本地列表，之后只发送新增条目。</summary>
+public sealed record LogDeltaDto(bool Full, List<LogDto> Items);
+
+public sealed record LogDto(long Seq, long AtMs, string Level, string Category, string Message);
 
 public sealed record AuthorDto(
     uint UserId,

@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Net.WebSockets;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 
 namespace PixivArtworkSync.Web;
@@ -9,13 +11,14 @@ namespace PixivArtworkSync.Web;
 ///
 /// 帧格式（小端序）：[PktLength: UInt32][CmdId: UInt16][Codec: UInt8][Payload]
 /// 客户端请求体为纯二进制明文（例如 logs 请求就是 UInt16 的 take）。
+/// 状态与流量按连接做增量推送：只发送变化的节点，无变化时发送空对象/空数组。
 /// </summary>
 public static class LiveSocket
 {
     private const int MaxMessage = 256 * 1024;
     private static int _activeConnections;
 
-    /// <summary>当前活跃的实时连接数（诊断用，OpenTelemetry 风格的轻量计数）。</summary>
+    /// <summary>当前活跃的实时连接数（诊断用）。</summary>
     public static int ActiveConnections => Volatile.Read(ref _activeConnections);
 
     public static void Map(WebApplication app, string basePath)
@@ -52,8 +55,17 @@ public static class LiveSocket
     {
         var allowDeflate = true;
         var sends = new SemaphoreSlim(1, 1);
+        var statusGate = new SemaphoreSlim(1, 1);
+        var trafficGate = new SemaphoreSlim(1, 1);
+        var logsGate = new SemaphoreSlim(1, 1);
         var clientPage = 1;   // 由客户端请求决定；后台推送沿用该页与页大小
-        var clientSize = 20;  // 0/超大值表示“显示所有”
+        var clientSize = 20;  // 0 表示“显示所有”
+
+        JsonObject? lastStatus = null;
+        Dictionary<long, TrafficBucketDto> lastMinutes = [];
+        var trafficInitialized = false;
+        long lastLogSeq = 0;
+        var logsInitialized = false;
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
@@ -72,6 +84,68 @@ public static class LiveSocket
             }
         }
 
+        async Task SendStatusAsync(int page, int size)
+        {
+            await statusGate.WaitAsync(linked.Token);
+            try
+            {
+                var status = LivePayloads.BuildStatus(sp, page, size);
+                var current = (JsonObject)JsonSerializer.SerializeToNode(status, WireProtocol.JsonOptions)!;
+                var delta = lastStatus is null ? current : LiveDelta.Diff(lastStatus, current);
+                lastStatus = current;
+                if (delta.Count == 0) return;
+                await SendAsync(WireProtocol.CmdStatusResponse, delta);
+            }
+            finally
+            {
+                statusGate.Release();
+            }
+        }
+
+        async Task SendTrafficAsync()
+        {
+            await trafficGate.WaitAsync(linked.Token);
+            try
+            {
+                var minutes = LivePayloads.BuildTraffic(sp);
+                var full = !trafficInitialized;
+                if (full && minutes.Count == 0) return;
+
+                var changed = full ? minutes : ChangedBuckets(minutes, lastMinutes);
+                if (changed.Count == 0) return;
+
+                await SendAsync(WireProtocol.CmdTrafficResponse, new TrafficDeltaDto(full, changed));
+
+                lastMinutes = minutes.ToDictionary(b => b.StartMs);
+                trafficInitialized = true;
+            }
+            finally
+            {
+                trafficGate.Release();
+            }
+        }
+
+        async Task SendLogsAsync(int take)
+        {
+            await logsGate.WaitAsync(linked.Token);
+            try
+            {
+                var full = !logsInitialized;
+                var items = full
+                    ? LivePayloads.BuildLogs(sp, take)
+                    : LivePayloads.BuildLogsAfter(sp, lastLogSeq);
+                if (items.Count == 0) return;
+
+                if (full) logsInitialized = true;
+                lastLogSeq = Math.Max(lastLogSeq, items[0].Seq);
+                await SendAsync(WireProtocol.CmdLogsResponse, new LogDeltaDto(full, items));
+            }
+            finally
+            {
+                logsGate.Release();
+            }
+        }
+
         var push = Task.Run(async () =>
         {
             var tick = 0;
@@ -79,10 +153,8 @@ public static class LiveSocket
             {
                 try
                 {
-                    var (status, _) = LivePayloads.BuildStatus(sp, clientPage, clientSize);
-                    await SendAsync(WireProtocol.CmdStatusResponse, status);
-                    if (tick % 3 == 0)
-                        await SendAsync(WireProtocol.CmdTrafficResponse, LivePayloads.BuildTraffic(sp));
+                    await SendStatusAsync(clientPage, clientSize);
+                    if (tick % 3 == 0) await SendTrafficAsync();
                     tick++;
                 }
                 catch
@@ -163,19 +235,18 @@ public static class LiveSocket
                         clientPage = page;
                         clientSize = size;
 
-                        var (status, _) = LivePayloads.BuildStatus(sp, page, size);
-                        await SendAsync(WireProtocol.CmdStatusResponse, status);
+                        await SendStatusAsync(page, size);
                         break;
                     }
 
                     case WireProtocol.CmdTrafficRequest:
-                        await SendAsync(WireProtocol.CmdTrafficResponse, LivePayloads.BuildTraffic(sp));
+                        await SendTrafficAsync();
                         break;
 
                     case WireProtocol.CmdLogsRequest:
                     {
                         var take = body.Length >= 2 ? BinaryPrimitives.ReadUInt16LittleEndian(body) : (ushort)150;
-                        await SendAsync(WireProtocol.CmdLogsResponse, LivePayloads.BuildLogs(sp, take));
+                        await SendLogsAsync(take);
                         break;
                     }
 
@@ -196,7 +267,21 @@ public static class LiveSocket
             linked.Cancel();
             try { await push; } catch { }
             sends.Dispose();
+            statusGate.Dispose();
+            trafficGate.Dispose();
+            logsGate.Dispose();
         }
     }
-}
 
+    private static List<TrafficBucketDto> ChangedBuckets(
+        List<TrafficBucketDto> current, Dictionary<long, TrafficBucketDto> previous)
+    {
+        var changed = new List<TrafficBucketDto>();
+        foreach (var bucket in current)
+        {
+            if (!previous.TryGetValue(bucket.StartMs, out var old) || old != bucket)
+                changed.Add(bucket);
+        }
+        return changed;
+    }
+}

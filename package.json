@@ -1,0 +1,14 @@
+{
+  "name": "pixiv-artwork-sync-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Build-time minification of wwwroot assets (see publish.ps1)",
+  "license": "UNLICENSED",
+  "allowScripts": {
+    "esbuild": true
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "html-minifier-terser": "^7.2.0"
+  }
+}

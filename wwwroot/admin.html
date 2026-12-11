@@ -34,6 +34,18 @@
     </div>
 
     <div class="card flush">
+      <div class="toolbar" id="author-tools" style="padding:12px 16px 0;margin-bottom:12px">
+        <input id="author-search" type="text" placeholder="搜索作者名 / ID" autocomplete="off" style="width:220px">
+        <div class="seg" id="author-sort">
+          <button data-sort="name">名称</button>
+          <button data-sort="id">ID</button>
+          <button data-sort="next">下次更新</button>
+          <button data-sort="priority">优先级</button>
+        </div>
+        <div class="spacer"></div>
+        <span class="small muted" id="author-count"></span>
+      </div>
+
       <div style="overflow-x:auto">
         <table>
           <thead>
@@ -50,7 +62,20 @@
           <tbody id="author-rows"></tbody>
         </table>
       </div>
+
       <div id="empty" class="empty" style="display:none">还没有作者，点击右上角“添加作者”。</div>
+
+      <div id="author-pager-bar" style="display:none;align-items:center;gap:16px;padding:10px 16px 14px;border-top:1px solid var(--line);flex-wrap:wrap">
+        <button class="btn sm" id="author-show-all">显示所有</button>
+        <div class="spacer"></div>
+        <div class="pager" id="author-pager">
+          <button id="author-prev" title="上一页">‹</button>
+          <input id="author-page" type="text" inputmode="numeric" value="1">
+          <span class="of">/</span>
+          <span class="total" id="author-pages">1</span>
+          <button id="author-next" title="下一页">›</button>
+        </div>
+      </div>
     </div>
 
     <div class="card" style="margin-top:16px">
@@ -102,47 +127,182 @@ $('run-now').addEventListener('click', async () => {
   toast('已触发同步');
 });
 
-let authors = [];
+const AUTHOR_PAGE_SIZE = 20;
 
-async function loadAuthors() {
-  authors = await api.get('api/admin/authors');
+let authors = [];
+let authorPage = 1;
+let authorTotalPages = 1;
+let authorShowAll = false;
+let authorQuery = '';
+let authorSort = { key: 'id', dir: 1 };
+
+const authorName = a => a.name || `作者 ${a.userId}`;
+const sortLabel = { name: '名称', id: 'ID', next: '下次更新', priority: '优先级' };
+
+/** 下次更新时间：取图片/小说两条通道中更早的一条；都没有则排到最后。 */
+function nextDueAt(a) {
+  const due = [];
+  if (a.illust?.intervalMs > 0 && a.illust?.nextDueAtMs > 0) due.push(a.illust.nextDueAtMs);
+  if (a.novelsEnabled !== false && a.novel?.intervalMs > 0 && a.novel?.nextDueAtMs > 0) due.push(a.novel.nextDueAtMs);
+  return due.length ? Math.min(...due) : Number.MAX_SAFE_INTEGER;
+}
+
+function sortValue(a) {
+  switch (authorSort.key) {
+    case 'name': return authorName(a);
+    case 'next': return nextDueAt(a);
+    case 'priority': return a.priority;
+    default: return a.userId;
+  }
+}
+
+function filteredAuthors() {
+  const q = authorQuery.trim().toLowerCase();
+  const list = q
+    ? authors.filter(a => authorName(a).toLowerCase().includes(q) || String(a.userId).includes(q))
+    : [...authors];
+
+  list.sort((x, y) => {
+    const a = sortValue(x);
+    const b = sortValue(y);
+    const cmp = typeof a === 'string'
+      ? a.localeCompare(b, 'zh-CN', { sensitivity: 'base' })
+      : a === b ? 0 : a < b ? -1 : 1;
+    if (cmp !== 0) return cmp * authorSort.dir;
+    return x.userId - y.userId;
+  });
+
+  return list;
+}
+
+function renderSortButtons() {
+  for (const btn of $('author-sort').children) {
+    const on = btn.dataset.sort === authorSort.key;
+    btn.classList.toggle('on', on);
+    btn.textContent = sortLabel[btn.dataset.sort] + (on ? (authorSort.dir > 0 ? ' ↑' : ' ↓') : '');
+  }
+}
+
+function updateAuthorPager(total) {
+  authorTotalPages = authorShowAll ? 1 : Math.max(1, Math.ceil(total / AUTHOR_PAGE_SIZE));
+  authorPage = Math.min(Math.max(1, authorPage), authorTotalPages);
+
+  const bar = $('author-pager-bar');
+  const pager = $('author-pager');
+  const multiPage = authorTotalPages > 1 || authorShowAll;
+  bar.style.display = multiPage ? 'flex' : 'none';
+  pager.style.display = authorShowAll ? 'none' : '';
+  $('author-show-all').textContent = authorShowAll ? '折叠' : '显示所有';
+  $('author-pages').textContent = String(authorTotalPages);
+  $('author-page').value = String(authorPage);
+  $('author-prev').disabled = authorPage <= 1;
+  $('author-next').disabled = authorPage >= authorTotalPages;
+
+  $('author-count').textContent = authorQuery.trim()
+    ? `${total} / ${authors.length} 位作者`
+    : authorShowAll && total > AUTHOR_PAGE_SIZE
+      ? `${total} 位作者 · 全部`
+      : authorTotalPages > 1
+        ? `第 ${authorPage}/${authorTotalPages} 页 · ${total} 位作者`
+        : `${total} 位作者`;
+}
+
+function authorRow(a) {
+  return el('tr', {},
+    el('td', {},
+      el('div', { style: 'font-weight:600' }, authorName(a)),
+      el('div', { class: 'small muted' }, `#${a.userId}${a.note ? ' · ' + a.note : ''}`)),
+    el('td', {},
+      el('div', { class: 'prio' },
+        el('div', { class: 'prio-bar' }, el('i', { style: `width:${a.priority * 10}%` })),
+        el('span', { class: 'small mono' }, String(a.priority)))),
+    el('td', { class: 'mono small' }, fmt.interval(a.illust.intervalMs)),
+    el('td', { class: 'mono small' }, fmt.dateTime(a.illust.nextDueAtMs)),
+    el('td', { class: 'mono small' }, a.novel.intervalMs ? fmt.interval(a.novel.intervalMs) : '—'),
+    el('td', {},
+      a.enabled
+        ? el('span', { class: 'small', style: 'color:var(--ok)' }, '启用')
+        : el('span', { class: 'small', style: 'color:var(--ink-3)' }, '暂停'),
+      a.profile404Count ? el('span', { class: 'badge chg', style: 'margin-left:6px' }, `404×${a.profile404Count}`) : null),
+    el('td', {},
+      el('div', { class: 'row-actions' },
+        el('button', { class: 'btn sm', onclick: () => editAuthor(a) }, '编辑'),
+        el('button', { class: 'btn sm', onclick: () => runAuthor(a) }, '同步'),
+        el('button', { class: 'btn sm danger', onclick: () => removeAuthor(a) }, '删除'))));
+}
+
+function renderAuthors() {
+  const list = filteredAuthors();
+  const total = list.length;
+  updateAuthorPager(total);
+
   const rows = $('author-rows');
   rows.textContent = '';
 
-  if (!authors.length) {
+  if (!total) {
+    $('empty').textContent = authors.length ? '没有匹配的作者' : '还没有作者，点击右上角“添加作者”。';
     $('empty').style.display = '';
     return;
   }
   $('empty').style.display = 'none';
 
-  for (const a of authors) {
-    rows.append(el('tr', {},
-      el('td', {},
-        el('div', { style: 'font-weight:600' }, a.name || `作者 ${a.userId}`),
-        el('div', { class: 'small muted' }, `#${a.userId}${a.note ? ' · ' + a.note : ''}`)),
-      el('td', {},
-        el('div', { class: 'prio' },
-          el('div', { class: 'prio-bar' }, el('i', { style: `width:${a.priority * 10}%` })),
-          el('span', { class: 'small mono' }, String(a.priority)))),
-      el('td', { class: 'mono small' }, fmt.interval(a.illust.intervalMs)),
-      el('td', { class: 'mono small' }, fmt.dateTime(a.illust.nextDueAtMs)),
-      el('td', { class: 'mono small' }, a.novel.intervalMs ? fmt.interval(a.novel.intervalMs) : '—'),
-      el('td', {},
-        a.enabled
-          ? el('span', { class: 'small', style: 'color:var(--ok)' }, '启用')
-          : el('span', { class: 'small', style: 'color:var(--ink-3)' }, '暂停'),
-        a.profile404Count ? el('span', { class: 'badge chg', style: 'margin-left:6px' }, `404×${a.profile404Count}`) : null),
-      el('td', {},
-        el('div', { class: 'row-actions' },
-          el('button', { class: 'btn sm', onclick: () => editAuthor(a) }, '编辑'),
-          el('button', { class: 'btn sm', onclick: () => runAuthor(a) }, '同步'),
-          el('button', { class: 'btn sm danger', onclick: () => removeAuthor(a) }, '删除')))));
-  }
+  const start = authorShowAll ? 0 : (authorPage - 1) * AUTHOR_PAGE_SIZE;
+  const end = authorShowAll ? total : Math.min(start + AUTHOR_PAGE_SIZE, total);
+  for (const a of list.slice(start, end)) rows.append(authorRow(a));
 }
+
+async function loadAuthors() {
+  authors = await api.get('api/admin/authors');
+  renderAuthors();
+}
+
+function gotoAuthorPage(page) {
+  const target = Math.max(1, Math.min(authorTotalPages, page));
+  if (target === authorPage) return;
+  authorPage = target;
+  renderAuthors();
+}
+
+$('author-search').addEventListener('input', ev => {
+  authorQuery = ev.target.value;
+  authorPage = 1;
+  renderAuthors();
+});
+
+$('author-sort').addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-sort]');
+  if (!btn) return;
+  const key = btn.dataset.sort;
+  if (authorSort.key === key) {
+    authorSort.dir *= -1;
+  } else {
+    authorSort = { key, dir: key === 'priority' ? -1 : 1 };
+  }
+  authorPage = 1;
+  renderSortButtons();
+  renderAuthors();
+});
+
+$('author-show-all').addEventListener('click', () => {
+  authorShowAll = !authorShowAll;
+  if (!authorShowAll) authorPage = 1;
+  renderAuthors();
+});
+
+$('author-prev').addEventListener('click', () => gotoAuthorPage(authorPage - 1));
+$('author-next').addEventListener('click', () => gotoAuthorPage(authorPage + 1));
+$('author-page').addEventListener('change', ev => {
+  const v = parseInt(ev.target.value, 10);
+  if (Number.isFinite(v)) gotoAuthorPage(v);
+  else ev.target.value = String(authorPage);
+});
+$('author-page').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { ev.preventDefault(); ev.target.blur(); }
+});
 
 async function runAuthor(a) {
   try {
-    await api.send(`api/admin/authors/${a.userId}/run`, 'POST');
+    await api.send(`api/admin/run?userId=${encodeURIComponent(a.userId)}`, 'POST');
     toast(`已排队同步 ${a.name || a.userId}`);
   } catch (e) { toast('操作失败'); }
 }
@@ -178,7 +338,7 @@ function editAuthor(a) {
           note: note.value || null,
         };
         try {
-          await api.send(`api/admin/authors/${a.userId}`, 'PATCH', payload);
+          await api.send(`api/admin/authors?userId=${encodeURIComponent(a.userId)}`, 'PATCH', payload);
           dlg.close();
           toast('已保存');
           await loadAuthors();
@@ -241,7 +401,7 @@ function removeAuthor(a) {
       el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
       el('button', { class: 'btn danger', onclick: async () => {
         try {
-          await api.send(`api/admin/authors/${a.userId}`, 'DELETE');
+          await api.send(`api/admin/authors?userId=${encodeURIComponent(a.userId)}`, 'DELETE');
           dlg.close();
           toast('已删除');
           await loadAuthors();
@@ -277,6 +437,7 @@ async function loadSettings() {
   } catch { }
 }
 
+renderSortButtons();
 checkSession();
 </script>
 </body>

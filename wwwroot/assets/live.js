@@ -1,14 +1,12 @@
 /**
- * PAS 实时通道客户端。
+ * PAS 实时通道客户端（页内直连）。
  *
  * 协议（全部小端序）：
  *   [PktLength: u32][CmdId: u16][Codec: u8][Payload]
  *   Codec 0 = 明文 JSON，1 = Deflate（raw）压缩的 JSON。
  *
  * 请求体是纯二进制明文，例如 logs 请求只发一个 u16 的 take。
- *
- * 浏览器若支持 DecompressionStream('deflate-raw') 则声明能力，服务端才会压缩；
- * 否则服务端始终发明文，保证兼容。
+ * 状态帧是增量：客户端在本地合并，收到空对象时直接忽略。
  */
 
 export const Cmd = {
@@ -27,7 +25,6 @@ export const Cmd = {
   Error: 0x8fff,
 };
 
-const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 const supportsDeflate = (() => {
@@ -71,6 +68,21 @@ async function inflateRaw(bytes) {
   return new Uint8Array(buf);
 }
 
+/** 递归合并状态增量；数组整体替换。 */
+function mergePatch(target, patch) {
+  for (const [key, value] of Object.entries(patch)) {
+    const old = target[key];
+    if (
+      value && typeof value === 'object' && !Array.isArray(value) &&
+      old && typeof old === 'object' && !Array.isArray(old)
+    ) {
+      mergePatch(old, value);
+    } else {
+      target[key] = value;
+    }
+  }
+}
+
 export class PasSocket {
   constructor(url) {
     this.url = url;
@@ -80,10 +92,8 @@ export class PasSocket {
     this.retry = 0;
     this.closed = false;
     this.ready = false;
-
-    // 优先使用 SharedWorker：页面切换/刷新时连接不重建。
-    this.worker = null;
-    this.port = null;
+    this.status = null;
+    this.chain = Promise.resolve();
   }
 
   on(cmd, fn) {
@@ -94,49 +104,7 @@ export class PasSocket {
 
   connect() {
     this.closed = false;
-
-    if (this.trySharedWorker()) return;
-
     this.connectDirect();
-  }
-
-  /** SharedWorker 不可用（如某些隐私模式）时返回 false，由调用方回退。 */
-  trySharedWorker() {
-    if (typeof SharedWorker === 'undefined') return false;
-
-    try {
-      const worker = new SharedWorker(new URL('./ws-worker.js', import.meta.url), {
-        name: 'pas-live',
-      });
-
-      this.worker = worker;
-      this.port = worker.port;
-      this.port.onmessage = ev => this.handleWorkerMessage(ev.data);
-      this.port.start();
-      this.port.postMessage({ t: 'init', path: this.url });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async handleWorkerMessage(msg) {
-    if (!msg) return;
-
-    if (msg.t === 'state') {
-      const wasReady = this.ready;
-      this.ready = !!msg.ready;
-      if (this.ready && !wasReady) {
-        // 连接就绪：发出 Hello 并冲刷排队的请求。
-        this.send(Cmd.Hello, new Uint8Array([supportsDeflate ? 1 : 0]));
-        for (const [cmd, body] of this.queue.splice(0)) this.send(cmd, body);
-      }
-      return;
-    }
-
-    if (msg.t === 'frame' && msg.buf) {
-      await this.handleFrame(new Uint8Array(msg.buf));
-    }
   }
 
   async handleFrame(buf) {
@@ -149,9 +117,18 @@ export class PasSocket {
       if (codec === 1) payload = await inflateRaw(payload);
 
       const text = textDecoder.decode(payload);
-      const data = text.length ? JSON.parse(text) : null;
+      let data = text.length ? JSON.parse(text) : null;
+      const patch = cmd === Cmd.StatusResponse ? data : null;
+
+      if (cmd === Cmd.StatusResponse) {
+        if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length === 0) return;
+        if (this.status) mergePatch(this.status, data);
+        else this.status = data;
+        data = this.status;
+      }
+
       for (const fn of this.handlers.get(cmd) || []) {
-        try { fn(data); } catch (err) { console.error(err); }
+        try { fn(data, patch); } catch (err) { console.error(err); }
       }
     } catch (err) {
       console.error('ws decode failed', err);
@@ -159,40 +136,58 @@ export class PasSocket {
   }
 
   connectDirect() {
-    const ws = new WebSocket(this.url);
-    ws.binaryType = 'arraybuffer';
+    if (this.closed) return;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+
+    let ws;
+    try {
+      ws = new WebSocket(this.url);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+
     this.ws = ws;
+    ws.binaryType = 'arraybuffer';
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.retry = 0;
       this.ready = true;
+      this.status = null;
       this.send(Cmd.Hello, new Uint8Array([supportsDeflate ? 1 : 0]));
       for (const [cmd, body] of this.queue.splice(0)) this.send(cmd, body);
     };
 
-    ws.onmessage = ev => this.handleFrame(new Uint8Array(ev.data));
-
-    ws.onclose = () => {
-      this.ready = false;
-      if (this.closed) return;
-      const delay = Math.min(10000, 500 * Math.pow(1.8, this.retry++));
-      setTimeout(() => this.connectDirect(), delay);
+    ws.onmessage = ev => {
+      if (this.ws !== ws) return;
+      const buf = new Uint8Array(ev.data);
+      this.chain = this.chain.then(() => this.handleFrame(buf)).catch(err => console.error(err));
     };
 
-    ws.onerror = () => { try { ws.close(); } catch {} };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.ready = false;
+      this.status = null;
+      if (this.closed) return;
+      this.scheduleReconnect();
+    };
+
+    ws.onerror = () => {
+      if (this.ws !== ws) return;
+      try { ws.close(); } catch {}
+    };
+  }
+
+  scheduleReconnect() {
+    if (this.closed) return;
+    const delay = Math.min(10000, 500 * Math.pow(1.8, this.retry++));
+    setTimeout(() => this.connectDirect(), delay);
   }
 
   send(cmd, payload = new Uint8Array(0)) {
     const frame = buildFrame(cmd, payload);
-
-    if (this.port) {
-      if (!this.ready) {
-        this.queue.push([cmd, payload]);
-        return false;
-      }
-      this.port.postMessage({ t: 'frame', buf: frame }, [frame.buffer]);
-      return true;
-    }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(frame);
@@ -229,10 +224,13 @@ export class PasSocket {
   }
 
   close() {
-    // 共享连接由 worker 保活，这里只解除本页面的登记。
     this.closed = true;
-    try { this.port?.postMessage({ t: 'bye' }); } catch {}
-    try { this.ws?.close(); } catch {}
+    this.ready = false;
+    this.status = null;
+    this.queue.length = 0;
+    const ws = this.ws;
+    this.ws = null;
+    try { ws?.close(); } catch {}
   }
 }
 
@@ -244,21 +242,20 @@ export function liveSocketUrl() {
 }
 
 /**
- * 全局共享的连接：顶部状态栏与页面主体复用同一个 WebSocket，
- * 避免多条连接、也避免退化成 REST 轮询。
+ * 页面级单例连接：顶部状态栏与页面主体复用同一个 WebSocket。
+ * 页面切换/关闭时连接随之关闭，不做后台保活。
  */
-let sharedSocket = null;
+let liveSocket = null;
 
-export function getSharedSocket() {
-  if (!sharedSocket) {
-    sharedSocket = new PasSocket(liveSocketUrl());
-    sharedSocket.connect();
+export function getLiveSocket() {
+  if (!liveSocket) {
+    liveSocket = new PasSocket(liveSocketUrl());
+    liveSocket.connect();
 
-    // 页面卸载时通知 worker 解除登记（worker 会保活一段时间，覆盖切页空档）。
-    window.addEventListener('pagehide', () => {
-      try { sharedSocket?.port?.postMessage({ t: 'bye' }); } catch {}
+    window.addEventListener('pagehide', () => liveSocket.close());
+    window.addEventListener('pageshow', ev => {
+      if (ev.persisted) liveSocket.connect();
     });
   }
-  return sharedSocket;
+  return liveSocket;
 }
-

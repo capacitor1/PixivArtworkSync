@@ -23,6 +23,9 @@ public sealed class StatsService
     /// <summary>窗口内最多保留的采样点数，防止高并发下无限增长。</summary>
     private const int MaxSamples = 4096;
 
+    /// <summary>实时速度曲线保留的采样点数；采样约 2 秒一次，约合最近 60 秒。</summary>
+    private const int SpeedSeriesMax = 30;
+
     private readonly object _gate = new();
     private readonly Stopwatch _clock = Stopwatch.StartNew();
 
@@ -297,7 +300,8 @@ public sealed class StatsService
 
             var speed = RateLocked();
             _speedSeries.Add(Math.Round(speed, 1));
-            if (_speedSeries.Count > 120) _speedSeries.RemoveRange(0, _speedSeries.Count - 120);
+            if (_speedSeries.Count > SpeedSeriesMax)
+                _speedSeries.RemoveRange(0, _speedSeries.Count - SpeedSeriesMax);
 
             // lifetime 增量：写入分钟/小时桶（桶内是“该区间内的增量”）。
             var deltaBytes = Math.Max(0, _lifeBytes - _sampledBytes);

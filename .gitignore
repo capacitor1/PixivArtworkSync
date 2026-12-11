@@ -20,6 +20,9 @@ Pixiv/
 *.bak-*
 *.broken-*
 
+# 压缩工具的依赖（package.json / package-lock.json 需要提交）
+node_modules/
+
 # 编辑器
 .vs/
 .vscode/

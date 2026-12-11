@@ -3,7 +3,7 @@ using System.Text;
 
 namespace PixivArtworkSync.Core;
 
-public sealed record LogEntry(long AtMs, string Level, string Category, string Message);
+public sealed record LogEntry(long Sequence, long AtMs, string Level, string Category, string Message);
 
 /// <summary>
 /// 内部缓存型日志：内存环形缓冲 + 按天文件。默认不向控制台输出，保证全自动静默运行。
@@ -13,7 +13,9 @@ public sealed class LogService
     public const int MaxEntries = 4000;
 
     private readonly ConcurrentQueue<LogEntry> _entries = new();
+    private readonly object _writeGate = new();
     private readonly object _fileGate = new();
+    private long _sequence;
     private readonly string _logDir;
     private readonly bool _fileEnabled;
     private readonly bool _console;
@@ -31,15 +33,22 @@ public sealed class LogService
     public IReadOnlyList<LogEntry> Snapshot(int take = 300)
         => _entries.Reverse().Take(take).ToArray();
 
+    /// <summary>返回序号大于 cursor 的新日志，按最新在前排列。</summary>
+    public IReadOnlyList<LogEntry> SnapshotAfter(long cursor)
+        => _entries.Where(e => e.Sequence > cursor).Reverse().ToArray();
+
     public void Info(string category, string message) => Write("INFO", category, message);
     public void Warn(string category, string message) => Write("WARN", category, message);
     public void Error(string category, string message) => Write("ERROR", category, message);
 
     public void Write(string level, string category, string message)
     {
-        var entry = new LogEntry(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), level, category, message);
-        _entries.Enqueue(entry);
-        while (_entries.Count > MaxEntries) _entries.TryDequeue(out _);
+        var atMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        lock (_writeGate)
+        {
+            _entries.Enqueue(new LogEntry(++_sequence, atMs, level, category, message));
+            while (_entries.Count > MaxEntries) _entries.TryDequeue(out _);
+        }
 
         if (_console)
         {

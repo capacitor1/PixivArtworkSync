@@ -45,7 +45,7 @@
 
 <script type="module">
 import { api, fmt, el, renderTopbar } from './assets/app.js';
-import { getSharedSocket, Cmd } from './assets/live.js';
+import { getLiveSocket, Cmd } from './assets/live.js';
 
 renderTopbar('artworks');
 
@@ -76,7 +76,7 @@ function gateFor(item) {
 
 async function loadDays() {
   // 天列表由服务端通过 WebSocket 推送（Cmd.ArtworkDaysResponse）。
-  const sock = getSharedSocket();
+  const sock = getLiveSocket();
   sock.on(Cmd.ArtworkDaysResponse, renderDays);
   sock.requestDays();
 
@@ -334,7 +334,7 @@ function renderCard(item) {
  * 后端使用 Store 模式流式构建并支持 Range，浏览器可显示进度、可断点续传。
  */
 function downloadZip(item) {
-  const url = `api/download/${encodeURIComponent(item.kind)}/${encodeURIComponent(item.workId)}`;
+  const url = `api/download?kind=${encodeURIComponent(item.kind)}&id=${encodeURIComponent(item.workId)}`;
   const safeTitle = (item.title || item.workId).replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
 
   const a = document.createElement('a');

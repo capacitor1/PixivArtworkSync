@@ -77,7 +77,7 @@
         <span class="card-title">最近日志</span>
         <span class="card-sub">内部缓存</span>
       </div>
-      <div class="log-list" id="logs"></div>
+      <div class="log-list" id="logs"><div class="empty" style="padding:30px">暂无日志</div></div>
     </div>
   </section>
 
@@ -119,7 +119,7 @@
 
 <script type="module">
 import { api, fmt, el, renderTopbar } from './assets/app.js';
-import { getSharedSocket, Cmd } from './assets/live.js';
+import { getLiveSocket, Cmd } from './assets/live.js';
 
 renderTopbar('home');
 
@@ -130,11 +130,14 @@ let planTotalPages = 1;
 let planTotalLanes = 0;
 let planShowAll = false;
 
-let lastStatus = null;
-let lastTraffic = null;
 let socket = null;
+let startedAtMs = 0;
 
 const activityLabel = s => s.activity === 'downloading' ? '下载中' : s.activity === 'syncing' ? '同步中' : '空闲中';
+
+function updateUptime() {
+  if (startedAtMs > 0) $('uptime').textContent = fmt.duration(Date.now() - startedAtMs);
+}
 
 function drawLine(canvas, values, opts = {}) {
   const dpr = window.devicePixelRatio || 1;
@@ -202,21 +205,15 @@ function requestPlan() {
   socket.requestStatus(planShowAll ? 1 : planPage, planShowAll ? 0 : PLAN_PAGE_SIZE);
 }
 
-async function tick() {
-  // 状态数据只走 WebSocket。
-  if (socket && socket.ready) socket.requestStatus(planShowAll ? 1 : planPage, planShowAll ? 0 : PLAN_PAGE_SIZE);
-  setTimeout(tick, 3000);
-}
-
-function applyStatus(s) {
+function applyStatus(s, patch) {
   if (!s) return;
-  lastStatus = s;
 
   $('hero-status').textContent = activityLabel(s);
   $('hero-detail').textContent = s.currentAuthor
     ? `${s.currentLane === 'novel' ? '小说' : '图片'} · ${s.currentAuthor} · ${s.doneAuthors}/${s.totalAuthors}`
     : '等待下一次智能同步…';
-  $('uptime').textContent = fmt.duration(s.uptimeMs);
+  startedAtMs = s.startedAtMs || startedAtMs;
+  updateUptime();
   $('api-calls').textContent = fmt.num(s.runApiCalls);
 
   $('total-illusts').innerHTML = `${fmt.num(s.totalIllusts)}<small>图片</small>`;
@@ -233,18 +230,21 @@ function applyStatus(s) {
     formatY: v => v >= 1024 ? `${(v / 1024).toFixed(1)}M` : `${Math.round(v)}K`,
   });
 
-  planLanes = s.schedule?.lanes || [];
-  planTotalLanes = s.schedule?.totalLanes || planLanes.length;
-  planTotalPages = s.schedule?.totalPages || 1;
-  // 分页由服务端返回的页码决定；本地切换时以本地为准。
-  if (typeof s.schedule?.page === 'number') planPage = s.schedule.page;
+  // 计划只在服务端推送了 schedule 变化时重绘，避免每秒重建整张泳道图。
+  if (patch && 'schedule' in patch) {
+    planLanes = s.schedule?.lanes || [];
+    planTotalLanes = s.schedule?.totalLanes || planLanes.length;
+    planTotalPages = s.schedule?.totalPages || 1;
+    // 分页由服务端返回的页码决定；本地切换时以本地为准。
+    if (typeof s.schedule?.page === 'number') planPage = s.schedule.page;
 
-  // “显示所有”模式下，服务端按整页返回；此处不再覆盖本地已展开的数据。
-  if (planShowAll) {
-    planPage = 1;
+    // “显示所有”模式下，服务端按整页返回；此处不再覆盖本地已展开的数据。
+    if (planShowAll) {
+      planPage = 1;
+    }
+
+    renderPlan();
   }
-
-  renderPlan();
 }
 
 function updatePager() {
@@ -412,7 +412,7 @@ async function selectLane(userId) {
   let error = null;
 
   try {
-    profile = await api.get(`api/authors/${userId}`);
+    profile = await api.get(`api/authors?userId=${encodeURIComponent(userId)}`);
   } catch (err) {
     error = err.status === 404 ? '该作者没有已保存的资料（尚未成功同步过）' : `加载失败：${err.message}`;
   }
@@ -509,34 +509,36 @@ const speedState = {
   dragStartOffset: 0,
 };
 
-/** 把流量数据渲染成速度图（WebSocket 推送）。 */
+/** 分钟流量桶缓存：服务端按连接增量推送，这里按键合并。 */
+const trafficMinutes = new Map();
+
+/** 把流量增量渲染成速度图（WebSocket 推送）。 */
 function applyTraffic(t) {
   if (!t) return;
-  lastTraffic = t;
 
-  const now = t.nowMs;
+  if (t.full) trafficMinutes.clear();
+  for (const b of t.minutes || []) trafficMinutes.set(b.startMs, b.bytes);
+
+  const now = Date.now();
   const MINUTES = 72 * 60;
   const minuteStartNow = Math.floor(now / 60000) * 60000;
+  const oldest = minuteStartNow - (MINUTES - 1) * 60000;
 
-  const byStart = new Map();
-  for (const b of t.minutes || []) byStart.set(b.startMs, b);
+  for (const start of trafficMinutes.keys()) {
+    if (start < oldest) trafficMinutes.delete(start);
+  }
 
   // 保留完整分钟序列：缩放时不再损失精度。
   const raw = [];
   for (let i = MINUTES - 1; i >= 0; i--) {
     const start = minuteStartNow - i * 60000;
-    const b = byStart.get(start);
-    raw.push({ start, bytes: b ? b.bytes : 0 });
+    raw.push({ start, bytes: trafficMinutes.get(start) || 0 });
   }
 
   speedState.raw = raw;
   speedState.now = now;
   updateSpeedHint();
   renderSpeedChart();
-}
-
-async function loadTraffic() {
-  if (socket && socket.ready) socket.requestTraffic();
 }
 
 /** 按当前可视窗口取数据，并压缩到画布像素宽度。支持向左偏移浏览历史。 */
@@ -737,19 +739,23 @@ function renderSpeedChart() {
   }
 }
 
-function applyLogs(logs) {
+const LOG_MAX = 200;
+let logItems = [];
+let logSeq = 0;
+
+function renderLogs() {
   const box = $('logs');
 
   // 日志按“最新在前”渲染，因此跟随最新日志应保持在顶部。
   const atTop = box.scrollTop < 24;
 
   box.textContent = '';
-  if (!logs || !logs.length) {
+  if (!logItems.length) {
     box.append(el('div', { class: 'empty', style: 'padding:30px' }, '暂无日志'));
     return;
   }
 
-  for (const l of logs) {
+  for (const l of logItems) {
     const color = l.level === 'ERROR' ? 'var(--err)' : l.level === 'WARN' ? 'var(--warn)' : 'var(--ink-3)';
     box.append(el('div', {},
       el('span', { class: 'log-time', style: `color:${color}` }, fmt.time(l.atMs)),
@@ -761,6 +767,22 @@ function applyLogs(logs) {
   if (atTop) box.scrollTop = 0;
 }
 
+function applyLogs(delta) {
+  if (!delta) return;
+
+  if (delta.full) {
+    logItems = (delta.items || []).slice(0, LOG_MAX);
+    logSeq = logItems.reduce((max, l) => Math.max(max, l.seq), 0);
+  } else {
+    const incoming = (delta.items || []).filter(l => l.seq > logSeq);
+    if (!incoming.length) return;
+    logItems = [...incoming, ...logItems].slice(0, LOG_MAX);
+    logSeq = incoming.reduce((max, l) => Math.max(max, l.seq), logSeq);
+  }
+
+  renderLogs();
+}
+
 async function loadLogs() {
   if (socket && socket.ready) socket.requestLogs(40);
 }
@@ -768,8 +790,8 @@ async function loadLogs() {
 /* ---------------------------------------------------------------- realtime */
 
 function connectLive() {
-  // 共享连接：顶栏与页面主体复用同一条 WebSocket。
-  socket = getSharedSocket();
+  // 页面级连接：顶栏与页面主体复用同一条 WebSocket，离开页面即关闭。
+  socket = getLiveSocket();
 
   socket.on(Cmd.StatusResponse, applyStatus);
   socket.on(Cmd.TrafficResponse, applyTraffic);
@@ -905,11 +927,11 @@ function updateSpeedHint() {
   hint.textContent = `${fmtT(startMs)} – ${fmtT(endMs)} · ${span} · 双击复位`;
 }
 
-tick();
 bindPlanScroll();
 bindPager();
 bindSpeedChart();
 connectLive();
+setInterval(updateUptime, 1000);
 setInterval(loadLogs, 10000);
 window.addEventListener('resize', () => { renderSpeedChart(); renderPlan(); });
 </script>

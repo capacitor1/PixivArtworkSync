@@ -12,9 +12,9 @@
     <InvariantGlobalization>false</InvariantGlobalization>
 
     <!-- 版本号：发版时同步更新 -->
-    <Version>1.4.0</Version>
-    <FileVersion>1.4.0.0</FileVersion>
-    <AssemblyVersion>1.4.0.0</AssemblyVersion>
+    <Version>1.5.0</Version>
+    <FileVersion>1.5.0.0</FileVersion>
+    <AssemblyVersion>1.5.0.0</AssemblyVersion>
 
     <!-- 不需要预压缩的静态资源副本，保持发布目录干净 -->
     <CompressionEnabled>false</CompressionEnabled>
