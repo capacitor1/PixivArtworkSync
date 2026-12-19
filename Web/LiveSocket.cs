@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -17,6 +18,18 @@ public static class LiveSocket
 {
     private const int MaxMessage = 256 * 1024;
     private static int _activeConnections;
+
+    /// <summary>
+    /// 当前所有打开的连接。关闭进程时必须主动踢掉它们，否则 Kestrel 会一直等
+    /// 这些长连接结束（浏览器不主动断开就永远不返回），表现为命令行窗口假死。
+    /// </summary>
+    private static readonly ConcurrentDictionary<WebSocket, byte> _sockets = new();
+
+    /// <summary>
+    /// 全局关闭信号。CloseAllAsync 会取消它，所有接收循环据此立刻退出，
+    /// 不必等客户端回一个 Close 帧（很多客户端根本不会回）。
+    /// </summary>
+    private static readonly CancellationTokenSource _shutdown = new();
 
     /// <summary>当前活跃的实时连接数（诊断用）。</summary>
     public static int ActiveConnections => Volatile.Read(ref _activeConnections);
@@ -38,15 +51,71 @@ public static class LiveSocket
         });
     }
 
+    /// <summary>
+    /// 主动关闭全部连接（进程退出时调用）。
+    /// 用 1001 Going Away 告知客户端这是正常下线，前端会显示「连接已断开」。
+    /// </summary>
+    public static async Task CloseAllAsync(TimeSpan timeout)
+    {
+        var sockets = _sockets.Keys.ToArray();
+
+        if (sockets.Length == 0)
+        {
+            try { _shutdown.Cancel(); } catch { }
+            return;
+        }
+
+        using var cts = new CancellationTokenSource(timeout);
+
+        // 第一步：发 Close 帧，让客户端知道这是正常下线（前端会显示「连接已断开」）。
+        var closing = sockets.Select(async socket =>
+        {
+            try
+            {
+                if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                {
+                    await socket.CloseOutputAsync(
+                        WebSocketCloseStatus.EndpointUnavailable, "server shutting down", cts.Token);
+                }
+            }
+            catch
+            {
+                // 对端已断开或超时：忽略，后面统一收尾。
+            }
+        });
+
+        try { await Task.WhenAll(closing); } catch { }
+
+        // 第二步：取消所有接收循环。必须放在发完 Close 帧之后 ——
+        // 这才会让处理器从 ReceiveAsync 返回，宿主才能完成关闭。
+        try { _shutdown.Cancel(); } catch { }
+
+        // 第三步：给客户端一点时间读到关闭帧，再强制收尾。
+        // 不加这一步的话 Abort 会抢先，客户端只能看到连接被重置。
+        try { await Task.Delay(100, CancellationToken.None); } catch { }
+
+        foreach (var socket in _sockets.Keys.ToArray())
+        {
+            try { socket.Abort(); } catch { }
+            Unregister(socket);
+        }
+    }
+
+    private static void Register(WebSocket socket) => _sockets.TryAdd(socket, 0);
+
+    private static void Unregister(WebSocket socket) => _sockets.TryRemove(socket, out _);
+
     private static async Task HandleAsync(WebSocket socket, IServiceProvider sp, CancellationToken ct)
     {
         Interlocked.Increment(ref _activeConnections);
+        Register(socket);
         try
         {
             await HandleCoreAsync(socket, sp, ct);
         }
         finally
         {
+            Unregister(socket);
             Interlocked.Decrement(ref _activeConnections);
         }
     }
@@ -56,18 +125,23 @@ public static class LiveSocket
         var allowDeflate = true;
         var sends = new SemaphoreSlim(1, 1);
         var statusGate = new SemaphoreSlim(1, 1);
+        var fastGate = new SemaphoreSlim(1, 1);
         var trafficGate = new SemaphoreSlim(1, 1);
         var logsGate = new SemaphoreSlim(1, 1);
         var clientPage = 1;   // 由客户端请求决定；后台推送沿用该页与页大小
         var clientSize = 20;  // 0 表示“显示所有”
 
         JsonObject? lastStatus = null;
+        JsonObject? lastFastStatus = null;
         Dictionary<long, TrafficBucketDto> lastMinutes = [];
         var trafficInitialized = false;
         long lastLogSeq = 0;
         var logsInitialized = false;
 
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // 三路取消：请求中止（客户端断开）、连接自身关闭、进程整体关闭。
+        // 第三路是关键 —— 进程关闭时仅 Abort 连接不足以让 ReceiveAsync 返回，
+        // 必须显式取消它，否则宿主会一直等这个请求结束。
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
 
         async Task SendAsync<T>(ushort cmd, T payload)
         {
@@ -99,6 +173,28 @@ public static class LiveSocket
             finally
             {
                 statusGate.Release();
+            }
+        }
+
+        /// <summary>
+        /// 高频轻量状态：只序列化变化中的标量字段，单帧通常只有几十字节。
+        /// 计划泳道不参与，因此可以远高于完整状态帧的频率推送。
+        /// </summary>
+        async Task SendFastStatusAsync()
+        {
+            await fastGate.WaitAsync(linked.Token);
+            try
+            {
+                var fast = LivePayloads.BuildFastStatus(sp);
+                var current = (JsonObject)JsonSerializer.SerializeToNode(fast, WireProtocol.JsonOptions)!;
+                var delta = lastFastStatus is null ? current : LiveDelta.Diff(lastFastStatus, current);
+                lastFastStatus = current;
+                if (delta.Count == 0) return;
+                await SendAsync(WireProtocol.CmdFastStatusResponse, delta);
+            }
+            finally
+            {
+                fastGate.Release();
             }
         }
 
@@ -148,13 +244,17 @@ public static class LiveSocket
 
         var push = Task.Run(async () =>
         {
+            // 500ms 一拍：轻量状态每拍推送（2 次/秒），
+            // 完整状态（含计划泳道）每 3 拍（1.5 秒），流量桶每 6 拍（3 秒）。
+            const int FastIntervalMs = 500;
             var tick = 0;
             while (!linked.Token.IsCancellationRequested && socket.State == WebSocketState.Open)
             {
                 try
                 {
-                    await SendStatusAsync(clientPage, clientSize);
-                    if (tick % 3 == 0) await SendTrafficAsync();
+                    await SendFastStatusAsync();
+                    if (tick % 3 == 0) await SendStatusAsync(clientPage, clientSize);
+                    if (tick % 6 == 0) await SendTrafficAsync();
                     tick++;
                 }
                 catch
@@ -162,7 +262,7 @@ public static class LiveSocket
                     break;
                 }
 
-                try { await Task.Delay(1500, linked.Token); }
+                try { await Task.Delay(FastIntervalMs, linked.Token); }
                 catch (OperationCanceledException) { break; }
             }
         }, linked.Token);
@@ -239,6 +339,10 @@ public static class LiveSocket
                         break;
                     }
 
+                    case WireProtocol.CmdFastStatusRequest:
+                        await SendFastStatusAsync();
+                        break;
+
                     case WireProtocol.CmdTrafficRequest:
                         await SendTrafficAsync();
                         break;
@@ -268,6 +372,7 @@ public static class LiveSocket
             try { await push; } catch { }
             sends.Dispose();
             statusGate.Dispose();
+            fastGate.Dispose();
             trafficGate.Dispose();
             logsGate.Dispose();
         }

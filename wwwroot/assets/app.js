@@ -248,7 +248,7 @@ export function renderTopbar(active) {
     el('div', { class: 'topbar-inner' },
       el('a', { class: 'brand', href: 'index.html' },
         el('img', { src: 'favicon.ico', alt: '' }),
-        el('span', {}, 'PixivArtworkSync', el('small', { style: 'display:block;margin-top:-2px' }, 'PAS'))),
+        el('span', {}, 'PixivArtworkSync')),
       el('nav', { class: 'nav' },
         items.map(([href, label, key]) =>
           el('a', { href, class: active === key ? 'active' : '' }, label))),
@@ -260,35 +260,58 @@ export function renderTopbar(active) {
 
   // 顶部状态栏复用页面级的实时连接，不再单独轮询 REST。
   const sock = getLiveSocket();
-  let seen = false;
 
-  sock.on(Cmd.StatusResponse, s => {
-    seen = true;
+  /**
+   * 顶栏只表达两件事：
+   *   - 连接是否健康（由 socket.state 决定，与业务数据无关）；
+   *   - 连接正常时顺带显示同步进度。
+   *
+   * 关键：服务端被掐掉后，本地残留的 status 仍然是 idle，若直接用 activity
+   * 渲染，页面会一直显示“空闲中”，看起来像一切正常。所以 offline 优先。
+   */
+  let lastStatus = null;
+
+  const renderTopbar = () => {
     const dot = document.getElementById('status-dot');
     const label = document.getElementById('status-pill');
     if (!dot || !label) return;
 
+    if (sock.state === 'offline') {
+      dot.className = 'dot warn';
+      label.textContent = '连接已断开';
+      label.title = sock.lastError || '';
+      return;
+    }
+
+    if (sock.state === 'connecting') {
+      dot.className = 'dot warn';
+      label.textContent = '连接中…';
+      label.title = '';
+      return;
+    }
+
+    // 在线：再按业务状态显示。
+    const s = lastStatus;
     const map = {
       idle: ['live', '空闲中'],
       syncing: ['busy', '同步中'],
       downloading: ['busy', '下载中'],
     };
-    const [cls, text] = map[s.activity] || ['live', '空闲中'];
+    const [cls, text] = s?.activity ? (map[s.activity] || ['live', '空闲中']) : ['live', '空闲中'];
     dot.className = 'dot ' + cls;
-    label.textContent = s.currentAuthor ? `${text} · ${s.currentAuthor}` : text;
-  });
+    label.textContent = s?.currentAuthor ? `${text} · ${s.currentAuthor}` : text;
+    label.title = '';
+  };
 
-  // 首帧前显示连接中；长时间无帧则提示离线。
-  const dot = document.getElementById('status-dot');
-  const label = document.getElementById('status-pill');
-  if (dot) dot.className = 'dot warn';
-  if (label) label.textContent = '连接中…';
+  const onStatus = s => {
+    if (!s) return;
+    lastStatus = s;
+    renderTopbar();
+  };
 
-  setTimeout(() => {
-    if (seen) return;
-    const d = document.getElementById('status-dot');
-    const l = document.getElementById('status-pill');
-    if (d) d.className = 'dot warn';
-    if (l) l.textContent = '离线';
-  }, 6000);
+  sock.on(Cmd.StatusResponse, onStatus);
+  sock.on(Cmd.FastStatusResponse, onStatus);
+  sock.onState(renderTopbar);
+
+  renderTopbar();
 }

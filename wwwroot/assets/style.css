@@ -174,8 +174,13 @@ button { font-family: inherit; }
 canvas { width: 100%; height: 100%; display: block; }
 
 /* ---------------------------------------------------------------- charts */
-/* 速度图：可缩放/可拖拽，用抓取光标提示。 */
-#chart-speed { cursor: grab; touch-action: pan-y; }
+/* 速度图：可缩放/可拖拽，用抓取光标提示。
+ *
+ * touch-action: none —— 图表自己接管单指拖动（平移时间轴）与双指捏合（缩放）。
+ * 若保留 pan-y，浏览器会先把横向拖动交给滚动容器，双指也会被解释成页面缩放，
+ * 结果手势根本传不到 JS。代价是页面不能在图表上纵向滚动，因此图表高度受限、
+ * 且只占内容区一小块。 */
+#chart-speed { cursor: grab; touch-action: none; }
 #chart-speed:active { cursor: grabbing; }
 
 .chart-wrap { position: relative; height: 200px; }
@@ -439,6 +444,7 @@ canvas { width: 100%; height: 100%; display: block; }
 
 .thumb {
   position: relative;
+  display: block;
   flex: 0 0 auto;
   width: 128px;
   height: 128px;
@@ -472,6 +478,11 @@ canvas { width: 100%; height: 100%; display: block; }
 
 .tl-meta { min-width: 0; flex: 1; }
 .tl-title { font-size: 15px; font-weight: 600; margin: 2px 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 详情模式的标题是真正的链接（浏览器右键菜单可用“在新标签页打开 / 复制链接地址”），
+ * 这里只给一点视觉提示，颜色仍跟随正文，避免整行变成蓝色。 */
+.tl-title > a { color: inherit; text-decoration: none; }
+.tl-title > a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.tl-title > a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tl-author { font-size: 13px; color: var(--ink-2); }
 .tl-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
 .tag { font-size: 11.5px; color: var(--ink-2); padding: 2px 7px; border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--line); }
@@ -531,8 +542,45 @@ canvas { width: 100%; height: 100%; display: block; }
 .wf-title { font-size: 12.5px; font-weight: 650; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .wf-meta { font-size: 11px; opacity: .8; margin-top: 3px; display: flex; gap: 8px; flex-wrap: wrap; }
 .wf-meta .pid { font-family: ui-monospace, Consolas, monospace; opacity: .9; }
-.wf-kind { position: absolute; top: 6px; left: 6px; font-size: 10px; font-weight: 700; letter-spacing: .4px; padding: 1px 5px; background: rgba(10,10,9,.74); color: #fff; border-radius: var(--radius-sm); }
-.wf-pid { position: absolute; top: 6px; right: 6px; font-size: 10px; font-family: ui-monospace, Consolas, monospace; padding: 1px 5px; background: rgba(10,10,9,.74); color: #fff; border-radius: var(--radius-sm); }
+.wf-kind {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .4px;
+  padding: 1px 5px;
+  background: rgba(10,10,9,.74);
+  color: #fff;
+  border-radius: var(--radius-sm);
+  z-index: 3;
+}
+
+/* 右上角一栏：下载按钮在左、ID 标签在右，二者共用同一行基线。
+ *
+ * 关键约束：ID 必须始终紧贴卡片右边缘，不能因为下载按钮的存在而下移或内缩。
+ * 因此顺序是「按钮 → ID」，按钮默认透明但仍占用固定宽度，那块空间落在图片内部
+ * （深色角标背景之上），视觉上不会出现 ID 与边缘之间的空洞。 */
+.wf-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  z-index: 3;
+}
+
+.wf-pid {
+  font-size: 10px;
+  font-family: ui-monospace, Consolas, monospace;
+  padding: 2px 5px;
+  background: rgba(10,10,9,.74);
+  color: #fff;
+  border-radius: var(--radius-sm);
+  line-height: 1.5;
+  flex: 0 0 auto;
+}
 
 .empty { text-align: center; padding: 56px 20px; color: var(--ink-3); font-size: 14px; }
 
@@ -578,29 +626,107 @@ canvas { width: 100%; height: 100%; display: block; }
 
 /* ugoira：canvas 按原始尺寸缩放显示，保持像素清晰。 */
 .ugoira-canvas {
+  /* 覆盖全局的 canvas { width:100%; height:100% }：
+   * contain 模式必须按位图原始尺寸等比缩放，否则会被拉伸变形。 */
+  width: auto;
+  height: auto;
   max-width: 100%;
   max-height: 82vh;
   display: block;
   background: #0b0b0a;
   image-rendering: auto;
 }
+
+/* 详情页动图舞台：canvas 居中，尺寸由播放器按原始像素决定。 */
+.ugoira-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  position: relative;
+}
+
+/* 列表 / 瀑布流封面缩略图：cover 模式，铺满容器并裁切。 */
+.ugoira-thumb {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.ugoira-thumb.cover {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+.ugoira-thumb .ugoira-canvas { max-width: 100%; max-height: 100%; }
+.ugoira-thumb .ugoira-canvas.cover {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  object-fit: cover;
+}
+
+.ugoira-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 8px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  background: color-mix(in srgb, var(--line) 60%, transparent);
+  pointer-events: none;
+}
+.ugoira-status:empty { background: transparent; }
+.ugoira-status.failed { color: var(--err); font-size: 11px; }
 .viewer .nav-btn {
   position: absolute;
   top: 50%;
+  /* 减去自身高度的一半，按钮中点才与 viewer 垂直中线重合。
+   * 原来直接写 translateY(-50%) 也依赖 line-height，箭头字符自身的基线
+   * 会让视觉中心偏下；改为 SVG 后配合这里严格的居中即可。 */
   transform: translateY(-50%);
-  width: 38px;
-  height: 38px;
+  width: 46px;
+  height: 64px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
   border-radius: var(--radius-sm);
-  border: 0;
-  background: rgba(255, 255, 255, .14);
+  border: 1px solid rgba(255, 255, 255, .22);
+  background: rgba(10, 10, 9, .58);
   color: #fff;
-  font-size: 18px;
   cursor: pointer;
   backdrop-filter: blur(6px);
+  opacity: .92;
+  transition: background .14s, opacity .14s, box-shadow .14s, transform .14s;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, .35);
 }
-.viewer .nav-btn:hover { background: rgba(255, 255, 255, .26); }
-.viewer .nav-btn.prev { left: 12px; }
-.viewer .nav-btn.next { right: 12px; }
+.viewer .nav-btn .nav-icon { display: block; }
+.viewer .nav-btn:hover {
+  background: rgba(10, 10, 9, .82);
+  opacity: 1;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .5);
+}
+.viewer .nav-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.viewer .nav-btn:active { transform: translateY(-50%) scale(.96); }
+.viewer .nav-btn.prev { left: 10px; }
+.viewer .nav-btn.next { right: 10px; }
+
+/* 窄屏：缩小按钮，避免遮挡画面（键盘仍然可用） */
+@media (max-width: 560px) {
+  .viewer .nav-btn { width: 34px; height: 48px; }
+  .viewer .nav-btn .nav-icon { width: 18px; height: 18px; }
+}
+
 .viewer .counter { position: absolute; bottom: 10px; right: 12px; color: #fff; font-size: 12px; background: rgba(0,0,0,.5); padding: 2px 8px; border-radius: var(--radius-sm); }
 .viewer .zoom-hint { position: absolute; bottom: 10px; left: 12px; color: rgba(255,255,255,.62); font-size: 11.5px; }
 
@@ -660,6 +786,10 @@ canvas { width: 100%; height: 100%; display: block; }
 .lb-stage img { transform-origin: center center; will-change: transform; }
 
 .title-lg { font-size: 20px; font-weight: 700; letter-spacing: -.3px; margin: 0 0 6px; }
+/* 标题链接：默认与正文同色，悬停时下划线，保留浏览器的原生上下文菜单能力。 */
+.title-lg .title-link { color: inherit; text-decoration: none; }
+.title-lg .title-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.title-lg .title-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .author-line { font-size: 14px; color: var(--ink-2); }
 .author-line b { color: var(--ink); font-weight: 600; }
 
@@ -682,6 +812,120 @@ canvas { width: 100%; height: 100%; display: block; }
   background: var(--panel);
 }
 
+/* ---------------------------------------------------------------- work facts */
+
+.fact-comment {
+  margin-top: 13px;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.fact-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+}
+
+.fact-row { display: flex; gap: 10px; }
+
+.fact-k {
+  flex: 0 0 68px;
+  color: var(--ink-3);
+  letter-spacing: .3px;
+}
+
+.fact-v {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- novel diff
+ * GitHub 风格的行级差异：新增绿底、删除红底，未变更行为普通正文。
+ * 用极低饱和的背景色，保持与页面整体的克制风格一致。 */
+.novel-diff {
+  max-height: 78vh;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font: 13px/1.7 ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+
+.diff-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  z-index: 1;
+}
+
+.diff-add { color: var(--ok); }
+.diff-del { color: var(--err); }
+
+.diff-hunk-head {
+  padding: 6px 14px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg));
+  border-top: 1px solid var(--line-2);
+  border-bottom: 1px solid var(--line-2);
+  user-select: none;
+}
+
+.diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 1px 14px 1px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-line.add { background: color-mix(in srgb, var(--ok) 11%, transparent); }
+.diff-line.del { background: color-mix(in srgb, var(--err) 11%, transparent); }
+
+.diff-no {
+  flex: 0 0 46px;
+  text-align: right;
+  padding-right: 10px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  user-select: none;
+  opacity: .7;
+}
+
+.diff-sign {
+  flex: 0 0 16px;
+  text-align: center;
+  font-weight: 700;
+  user-select: none;
+}
+
+.diff-line.add .diff-sign { color: var(--ok); }
+.diff-line.del .diff-sign { color: var(--err); }
+
+.diff-text { flex: 1; min-width: 0; }
+
+.diff-empty { padding: 40px 20px; text-align: center; color: var(--ink-3); font-size: 13px; }
+
 .jsonbox {
   margin-top: 14px;
   font: 12px/1.6 ui-monospace, "Cascadia Code", Consolas, monospace;
@@ -689,12 +933,80 @@ canvas { width: 100%; height: 100%; display: block; }
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   padding: 12px;
-  max-height: 260px;
+  /* 内容完整渲染，不再截断；这里只是可视区高度，可在框内滚动查看全文。 */
+  max-height: min(60vh, 560px);
   overflow: auto;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   color: var(--ink-2);
+  transition: background-color .18s ease, border-color .18s ease, color .18s ease;
 }
+
+/* JSON 标题行：左侧说明，右侧主题切换按钮。 */
+.json-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- json highlight
+ * 柔和的淡色标记：键名蓝灰、数字青绿、布尔紫、null 灰，
+ * 字符串保持正文原色（浅色背景下即黑色）。括号、逗号、缩进完全不着色，
+ * 让结构线保持干净，整体观感与页面其余部分一致。
+ *
+ * 背景由 data-json-theme 决定（亮 / 暗两套），与页面整体的深浅模式解耦：
+ * 用户可以在暗色页面里看亮色 JSON，也可以反过来。 */
+.json-hl {
+  --json-key: #6d7f96;
+  --json-num: #5b8b79;
+  --json-bool: #8a6f9e;
+  --json-null: #a8a29e;
+  --json-str: var(--ink);
+}
+
+/* 亮色：沿用页面原来的浅色底。 */
+.jsonbox.json-hl[data-json-theme="light"] {
+  --json-key: #6d7f96;
+  --json-num: #5b8b79;
+  --json-bool: #8a6f9e;
+  --json-null: #a8a29e;
+  --json-str: #1c1b1a;
+  background: var(--bg);
+  border-color: var(--line);
+  color: #57534e;
+  color-scheme: light;
+}
+
+/* 暗色：深灰黑底，同样的色相提亮，保证在深底上的可读性。 */
+.jsonbox.json-hl[data-json-theme="dark"] {
+  --json-key: #93a9c2;
+  --json-num: #85bda9;
+  --json-bool: #b39ccc;
+  --json-null: #7d7772;
+  --json-str: #f5f5f4;
+  background: #141413;
+  border-color: #2f2e2b;
+  color: #a8a29e;
+  color-scheme: dark;
+}
+
+/* 未显式选择时跟随系统（脚本总会写入 data-json-theme，这里只是兜底）。 */
+@media (prefers-color-scheme: dark) {
+  .jsonbox.json-hl:not([data-json-theme]) {
+    --json-key: #93a9c2;
+    --json-num: #85bda9;
+    --json-bool: #b39ccc;
+    --json-null: #7d7772;
+    --json-str: var(--ink);
+    color-scheme: dark;
+  }
+}
+
+.json-hl .json-key { color: var(--json-key); }
+.json-hl .json-str { color: var(--json-str); }
+.json-hl .json-num { color: var(--json-num); }
+.json-hl .json-bool { color: var(--json-bool); }
+.json-hl .json-null { color: var(--json-null); }
 
 /* ---------------------------------------------------------------- admin */
 .login-box { max-width: 360px; margin: 80px auto; }
@@ -908,32 +1220,37 @@ dialog .dlg-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 
 
 .detail-actions { margin-top: 18px; }
 
-/* 瀑布流卡片左上角下载按钮，悬停时显示 */
+/* 瀑布流卡片右上角下载按钮：位于 ID 标签左侧，悬停时原地淡入。
+ *
+ * 未悬停时按钮完全透明（opacity:0）且不接收指针事件，因此那块空间只是
+ * 图片上的空白，不会遮挡 ID、也不会在 ID 与卡片边缘之间产生可见缺口。 */
 .wf-download {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  width: 26px;
-  height: 26px;
+  position: relative;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
   border: 0;
   background: rgba(10, 10, 9, .74);
   color: #fff;
-  font-size: 14px;
+  font-size: 12px;
   font-weight: 700;
+  line-height: 1;
   border-radius: var(--radius-sm);
   cursor: pointer;
   opacity: 0;
+  pointer-events: none;
   transform: translateY(-2px);
   transition: opacity .16s, transform .16s, background .16s;
-  z-index: 3;
 }
 
-.wf-card:hover .wf-download { opacity: 1; transform: translateY(0); }
-.wf-download:hover { background: var(--accent); }
+.wf-card:hover .wf-download,
+.wf-download:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
 
-/* 卡片本身有 wf-kind 在左上角，下载按钮放到右上角避免重叠 */
-.wf-download { left: auto; right: 6px; }
-.wf-card .wf-pid { right: 6px; top: 34px; }
+.wf-download:hover { background: var(--accent); }

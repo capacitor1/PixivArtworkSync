@@ -6,8 +6,7 @@ namespace PixivArtworkSync.Core;
 public sealed record DueTask(uint UserId, string Lane, long DueAtMs, bool Manual);
 
 /// <summary>
-/// 全自动同步循环。取代 FPBD “固定间隔整体扫描”的做法：
-/// 每个作者的每条通道按 SyncDatabase 中的 nextDueAtMs 独立到期，
+/// 全自动同步循环：每个作者的每条通道按 SyncDatabase 中的 nextDueAtMs 独立到期，
 /// 循环只挑选“现在已到期”的任务执行。
 /// </summary>
 public sealed class Orchestrator
@@ -27,6 +26,7 @@ public sealed class Orchestrator
     private CancellationTokenSource? _currentCts;
     private DateTime _lastHeartbeat = DateTime.MinValue;
     private long _lastTrafficPersistMs;
+    private long _lastDailyFlushMs;
 
     public bool IsRunning => _running;
     public DateTime? LastCycleAt { get; private set; }
@@ -72,7 +72,8 @@ public sealed class Orchestrator
         if (recovered > 0) _log.Info("ORCH", $"Recovered {recovered} interrupted task(s).");
         _engine.LoadDownloadedIndexes();
 
-        // 独立采样循环：保证曲线在空闲时也持续采样（2 秒一次）。
+        // 独立采样循环：保证曲线在空闲时也持续采样。
+        // 250ms 一次，让实时速度与曲线在高频推送下有足够的时间分辨率。
         var sampler = SamplerLoopAsync(ct);
 
         try
@@ -121,7 +122,7 @@ public sealed class Orchestrator
             {
                 _log.Warn("ORCH", $"Sampler failed: {ex.Message}");
             }
-            await SafeDelay(TimeSpan.FromSeconds(2), ct);
+            await SafeDelay(TimeSpan.FromMilliseconds(250), ct);
         }
     }
 
@@ -354,7 +355,7 @@ public sealed class Orchestrator
 
             _data.ReadDatabase(db =>
             {
-                _stats.SampleTick(db.Traffic);
+                _stats.SampleTick(db.Traffic, nowMs);
                 TrimTraffic(db);
                 return 0;
             });
@@ -367,7 +368,12 @@ public sealed class Orchestrator
             }
 
             // updates/{day}.json 去抖落盘：同步进行中也定期写，避免崩溃丢失。
-            _data.FlushDaily();
+            // 采样循环已提到 500ms，这里限制为最多 1.5 秒写一次，避免磁盘压力。
+            if (nowMs - _lastDailyFlushMs >= 1500)
+            {
+                _lastDailyFlushMs = nowMs;
+                _data.FlushDaily();
+            }
         }
         catch (Exception ex)
         {

@@ -36,6 +36,13 @@ public sealed class AppData
     public string IllustsIndexPath => Path.Combine(SaveBasePath, Constants.DownloadedIllustsFileName);
     public string NovelsIndexPath => Path.Combine(SaveBasePath, Constants.DownloadedNovelsFileName);
 
+    /// <summary>
+    /// 小说私有数据库（updates/noveldb）：按 SHA256 内容寻址。
+    /// 归档目录的 txt / json / cover 仍是「原地覆盖」，但那只是给本地文件用的；
+    /// updates 页面读的是 CAS，因此历史条目永远指向当时的内容。
+    /// </summary>
+    public CasStore NovelCas { get; }
+
     public AppData(SettingsService settings)
     {
         _settings = settings;
@@ -44,6 +51,9 @@ public sealed class AppData
         StatePath = Path.Combine(settings.AppDir, Constants.SyncStateFileName);
 
         Directory.CreateDirectory(UpdatesDir);
+
+        NovelCas = new CasStore(Path.Combine(UpdatesDir, Constants.NovelDbDirName));
+        NovelCas.EnsureReady();
 
         _authors = JsonFile.Read<List<AuthorEntry>>(AuthorsPath) ?? [];
         _db = JsonFile.Read<SyncDatabase>(DatabasePath) ?? new SyncDatabase();
@@ -104,7 +114,15 @@ public sealed class AppData
             _daySummaries[name] = Summarize(name, file);
             foreach (var item in file.Items)
             {
-                _workIndex[$"{item.Kind}:{item.WorkId}"] = item;
+                var key = $"{item.Kind}:{item.WorkId}";
+                // 同一作品可能出现在多天的文件里：索引指向最新那条。
+                if (_workIndex.TryGetValue(key, out var existing)
+                    && existing.DownloadedAtMs >= item.DownloadedAtMs)
+                {
+                    continue;
+                }
+
+                _workIndex[key] = item;
             }
         }
     }

@@ -27,7 +27,7 @@ public static class FileNameHelper
         var name = builder.ToString().TrimEnd(' ', '.');
         if (string.IsNullOrWhiteSpace(name)) return "Unnamed";
 
-        // 保留设备名处理：FPBD 旧实现会生成 "CON_.txt" 这类错误结果，这里改为 "CON_.txt"
+        // 保留设备名处理：Windows 保留名（CON、PRN 等）后加下划线，避免无法创建。
         var baseName = Path.GetFileNameWithoutExtension(name);
         if (ReservedNames.Contains(baseName, StringComparer.OrdinalIgnoreCase))
         {

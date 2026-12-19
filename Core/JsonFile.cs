@@ -37,12 +37,12 @@ public static class JsonFile
     };
 
     /// <summary>
-    /// 与 FPBD 一致的序列化选项（WriteIndented = true）。
+    /// Pixiv 原装 JSON 的序列化选项（WriteIndented = true）。
     /// 必须逐字节一致，否则全文件 SHA256 变化会让未改动的文件被重复归档。
     /// </summary>
     public static readonly JsonSerializerOptions PixivOptions = new() { WriteIndented = true };
 
-    /// <summary>按 FPBD 的方式序列化：GetBytes(UTF8) → 字节，无 BOM，供全文件哈希比较。</summary>
+    /// <summary>按固定方式序列化：GetBytes(UTF8) → 字节，无 BOM，供全文件哈希比较。</summary>
     public static byte[] SerializePixivBytes<T>(T value)
         => Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value, PixivOptions));
 

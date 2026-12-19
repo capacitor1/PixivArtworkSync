@@ -1,3 +1,5 @@
+using PixivArtworkSync.Model;
+
 namespace PixivArtworkSync.Web;
 
 public sealed record StatusDto(
@@ -19,7 +21,35 @@ public sealed record StatusDto(
     long StartedAtMs,
     long UpdatedAtMs,
     double[] SpeedSeries,
-    ScheduleDto Schedule);
+    ScheduleDto Schedule,
+    /// <summary>服务端已运行的毫秒数。前端据此显示运行时长，不依赖本地时钟。</summary>
+    long UptimeMs = 0);
+
+/// <summary>
+/// 高频轻量状态帧：只包含会快速变化的字段，不含计划泳道。
+/// SpeedSeries 是服务端降采样后的最近 60 秒曲线（约 30 点），
+/// 单帧通常只有几百字节，可以每秒推送数次；计划数据仍由 StatusDto 低频推送。
+/// </summary>
+public sealed record FastStatusDto(
+    string Activity,
+    string StatusText,
+    string? CurrentAuthor,
+    string? CurrentLane,
+    int TotalAuthors,
+    int DoneAuthors,
+    long RunBytes,
+    long RunFiles,
+    long RunWorks,
+    long RunApiCalls,
+    double RecentBytesPerSec,
+    double RecentFilesPerSec,
+    double RecentWorksPerSec,
+    long TotalIllusts,
+    long TotalNovels,
+    long StartedAtMs,
+    long UpdatedAtMs,
+    double[] SpeedSeries,
+    long UptimeMs = 0);
 
 public sealed record ScheduleDto(List<PlanLaneDto> Lanes, int TotalLanes, int Page, int PageSize, int TotalPages);
 
@@ -83,7 +113,13 @@ public sealed record ArtworkCardDto(
     long DownloadedAtMs,
     List<string>? Tags,
     int Width,
-    int Height);
+    int Height,
+    // 动图缩略图无法用 <img> 直接显示（本地只有 zip），前端用播放器解压播放。
+    // 非动图作品为 null，此时使用 PreviewUrl。
+    UgoiraInfoDto? Ugoira = null,
+    // 详细作品信息（列表页的悬停浮层也会用到标题/计数）
+    string? Comment = null,
+    long PublishedAtMs = 0);
 
 public sealed record ArtworkDetailDto(
     string WorkId,
@@ -101,7 +137,24 @@ public sealed record ArtworkDetailDto(
     string? NovelCoverUrl,
     string? JsonUrl,
     NovelInfoDto? Novel,
-    UgoiraInfoDto? Ugoira);
+    UgoiraInfoDto? Ugoira,
+    // 详细作品信息
+    string? AuthorAccount = null,
+    string? Comment = null,
+    string? Description = null,
+    long PublishedAtMs = 0,
+    long UploadedAtMs = 0,
+    int IllustType = 0,
+    int AiType = 0,
+    bool IsAi = false,
+    int BookmarkCount = 0,
+    int LikeCount = 0,
+    int ViewCount = 0,
+    int CommentCount = 0,
+    string? SeriesTitle = null,
+    string? SeriesPrevId = null,
+    string? SeriesNextId = null,
+    List<TagDetail>? TagDetails = null);
 
 public sealed record ArtworkPageDto(int Index, string Url, string OriginalName);
 
@@ -111,7 +164,13 @@ public sealed record NovelInfoDto(
     int Characters,
     string? Description,
     string? SeriesTitle,
-    List<string>? Tags);
+    List<string>? Tags,
+    /// <summary>正文的 CAS 引用（cas://sha256），用于标识版本。</summary>
+    string? TextRef = null,
+    /// <summary>正文的可访问地址（浏览器可直接 fetch）。</summary>
+    string? TextUrl = null,
+    /// <summary>DIFF 的可访问地址；本次不是更新时为 null。</summary>
+    string? DiffUrl = null);
 
 /// <summary>
 /// 动图播放信息。前端从 zipUrl 下载原始 zip，用 JS 解压，

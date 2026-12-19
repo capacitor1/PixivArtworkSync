@@ -12,9 +12,8 @@
   <section class="card" style="margin-bottom:16px">
     <div class="hero">
       <div style="flex:1;min-width:240px">
-        <div class="card-sub" style="margin-bottom:6px">运行状态</div>
         <div class="hero-status" id="hero-status">空闲中</div>
-        <div class="hero-detail" id="hero-detail">等待下一次智能同步…</div>
+        <div class="hero-detail" id="hero-detail"></div>
       </div>
       <div class="stat" style="min-width:150px">
         <div class="k">运行时长</div>
@@ -49,13 +48,9 @@
   <section class="card" style="margin-bottom:16px">
     <div class="card-head">
       <span class="card-title">下载速度 · 最近 72 小时</span>
-      <span class="card-sub" id="chart-hint">每小时平均字节速度</span>
+      <span class="card-sub" id="chart-hint"></span>
     </div>
     <div class="chart-wrap auto"><canvas id="chart-speed"></canvas></div>
-    <div class="chart-legend">
-      <span><i style="background:var(--accent)"></i>下载速度</span>
-      <span><i class="vline" style="background:color-mix(in srgb, var(--err) 60%, transparent)"></i>现在</span>
-    </div>
   </section>
 
   <section class="grid cols-2" style="margin-bottom:16px">
@@ -75,7 +70,6 @@
     <div class="card">
       <div class="card-head">
         <span class="card-title">最近日志</span>
-        <span class="card-sub">内部缓存</span>
       </div>
       <div class="log-list" id="logs"><div class="empty" style="padding:30px">暂无日志</div></div>
     </div>
@@ -131,12 +125,36 @@ let planTotalLanes = 0;
 let planShowAll = false;
 
 let socket = null;
-let startedAtMs = 0;
+
+/**
+ * 运行时长以「服务端上报值 + 在线期间本地经过时间」推算：
+ *   1. 只在连接在线时前进 —— 服务端退出后停止走字；
+ *   2. 两次推送之间做插值 —— 推送间隔 0.5 秒，直接显示会让数字跳。
+ */
+let uptimeBaseMs = 0;      // 最近一次服务端上报的 uptime
+let uptimeRecvAt = 0;      // 收到该上报的本地时间戳（Date.now()）
+let uptimeLive = false;    // 当前是否允许继续走字
 
 const activityLabel = s => s.activity === 'downloading' ? '下载中' : s.activity === 'syncing' ? '同步中' : '空闲中';
 
+function uptimeNowMs() {
+  if (!uptimeBaseMs) return 0;
+  // 离线 / 连接中：冻结在最后一次已知值上。
+  if (!uptimeLive) return uptimeBaseMs;
+  return uptimeBaseMs + Math.max(0, Date.now() - uptimeRecvAt);
+}
+
 function updateUptime() {
-  if (startedAtMs > 0) $('uptime').textContent = fmt.duration(Date.now() - startedAtMs);
+  const ms = uptimeNowMs();
+  $('uptime').textContent = ms > 0 ? fmt.duration(ms) : '—';
+}
+
+/** 收到服务端状态帧时更新运行时长基准。 */
+function setUptime(uptimeMs) {
+  if (!Number.isFinite(uptimeMs) || uptimeMs <= 0) return;
+  uptimeBaseMs = uptimeMs;
+  uptimeRecvAt = Date.now();
+  updateUptime();
 }
 
 function drawLine(canvas, values, opts = {}) {
@@ -211,9 +229,9 @@ function applyStatus(s, patch) {
   $('hero-status').textContent = activityLabel(s);
   $('hero-detail').textContent = s.currentAuthor
     ? `${s.currentLane === 'novel' ? '小说' : '图片'} · ${s.currentAuthor} · ${s.doneAuthors}/${s.totalAuthors}`
-    : '等待下一次智能同步…';
-  startedAtMs = s.startedAtMs || startedAtMs;
-  updateUptime();
+    : '';
+
+  setUptime(s.uptimeMs);
   $('api-calls').textContent = fmt.num(s.runApiCalls);
 
   $('total-illusts').innerHTML = `${fmt.num(s.totalIllusts)}<small>图片</small>`;
@@ -305,10 +323,9 @@ function renderPlan() {
 
   const tracksEl = $('plan-tracks');
   const keepScrollLeft = tracksEl.scrollLeft;
-  const totalHits = planLanes.reduce((n, l) => n + l.hits.length, 0);
   $('plan-count').textContent = planTotalPages > 1
-    ? `${planTotalLanes} 位作者 · 第 ${planPage}/${planTotalPages} 页`
-    : `${planLanes.length} 位作者 · ${totalHits} 个任务点`;
+    ? `${planTotalLanes} 位作者 · ${planPage}/${planTotalPages}`
+    : `${planLanes.length} 位作者`;
   updatePager();
 
   labelsBox.textContent = '';
@@ -317,7 +334,7 @@ function renderPlan() {
 
   if (!planLanes.length) {
     labelsBox.append(el('div', { class: 'empty', style: 'padding:18px 0' }, '暂无'));
-    box.append(el('div', { class: 'empty' }, '没有排期'));
+    box.append(el('div', { class: 'empty' }, ''));
     $('plan-viewport').style.display = 'none';
     return;
   }
@@ -794,52 +811,235 @@ function connectLive() {
   socket = getLiveSocket();
 
   socket.on(Cmd.StatusResponse, applyStatus);
+  // 高频轻量状态：只更新实时数字与速度曲线，计划泳道仍由完整状态驱动。
+  socket.on(Cmd.FastStatusResponse, applyStatus);
   socket.on(Cmd.TrafficResponse, applyTraffic);
   socket.on(Cmd.LogsResponse, applyLogs);
 
   socket.on(Cmd.HelloAck, () => {
+    socket.requestFastStatus();
     requestPlan();
     socket.requestTraffic();
     socket.requestLogs(40);
   });
+
+  // 连接健康状态：断开时把首屏大字改成“连接已断开”，
+  // 否则本地残留的状态会一直显示“空闲中”，看不出服务端已经不可达。
+  socket.onState(state => applyConnection(state));
 }
 
-/** 速度图交互：滚轮缩放 + 拖拽平移 + 鼠标十字线。全部在前端完成。 */
+/**
+ * 首屏连接状态提示。
+ *
+ * 离线时用 hero 区域明确告知断开（否则本地残留状态会一直显示“空闲中”）；
+ * 同时冻结运行时长计时器 —— 服务端进程已经不可达，继续走字等于撒谎。
+ * 恢复在线后由下一条状态帧把内容刷回去。
+ */
+function applyConnection(state) {
+  const hero = $('hero-status');
+  const detail = $('hero-detail');
+  if (!hero || !detail) return;
+
+  // 只有真正在线时才让运行时长继续增长。
+  uptimeLive = state === 'online';
+
+  if (state === 'offline') {
+    hero.textContent = '连接已断开';
+    detail.textContent = socket?.lastError ? `${socket.lastError} · 正在重连…` : '正在重连…';
+    updateUptime();
+    return;
+  }
+
+  if (state === 'connecting') {
+    hero.textContent = '连接中…';
+    detail.textContent = '';
+    updateUptime();
+    return;
+  }
+
+  // 在线：让后续状态帧恢复显示；这里先把占位文案换掉。
+  if (hero.textContent === '连接已断开' || hero.textContent === '连接中…') {
+    hero.textContent = '空闲中';
+    detail.textContent = '';
+  }
+  updateUptime();
+}
+
+/**
+ * 速度图交互：
+ *   桌面 —— 滚轮缩放（锚定指针）+ 拖动平移 + 悬停十字线 + 双击复位；
+ *   移动 —— 双指捏合缩放 + 单指拖动平移 + 双击复位。
+ *
+ * 触摸必须用原生 touch 事件：PointerEvent 只给出单个触点，
+ * 无法算出捏合手势的距离变化，所以不能只靠 pointerdown/move。
+ */
 function bindSpeedChart() {
   const canvas = $('chart-speed');
   if (!canvas) return;
+
+  /** 把「时间轴上从左到右的相对位置」换算成 windowMin / offsetMin。 */
+  const zoomAt = (factor, ratio) => {
+    const oldWindow = speedState.windowMin;
+    const next = Math.round(
+      Math.max(speedState.minWindow, Math.min(speedState.maxWindow, oldWindow * factor)));
+    if (next === oldWindow) return false;
+
+    const clampedRatio = Math.max(0, Math.min(1, ratio));
+    // 保持指针下的那个时刻不动：重新计算向左的偏移。
+    const pointerMinFromRight = oldWindow * (1 - clampedRatio) + speedState.offsetMin;
+    const nextRatioFromRight = 1 - clampedRatio;
+    speedState.windowMin = next;
+    speedState.offsetMin = clampSpeedOffset(pointerMinFromRight - next * nextRatioFromRight);
+    return true;
+  };
+
+  /** 客户端 X 坐标 → 画布内相对位置（0 = 时间轴最左，1 = 最右）。 */
+  const ratioAt = clientX => {
+    const rect = canvas.getBoundingClientRect();
+    const g = speedState.geometry;
+    if (!g || g.iw <= 0) return 0.5;
+    return Math.max(0, Math.min(1, (clientX - rect.left - g.padL) / g.iw));
+  };
+
+  const resetView = () => {
+    speedState.windowMin = speedState.maxWindow;
+    speedState.offsetMin = 0;
+    updateSpeedHint();
+    renderSpeedChart();
+  };
+
+  /* ------------------------------------------------------------ 滚轮（桌面） */
 
   // 滚轮缩放：向上滚动放大（窗口变短），向下缩小。
   // 缩放锚定在鼠标位置，这样能“对准”某个时刻继续放大。
   canvas.addEventListener('wheel', ev => {
     ev.preventDefault();
-
-    const rect = canvas.getBoundingClientRect();
-    const g = speedState.geometry;
-    const oldWindow = speedState.windowMin;
-    const dir = ev.deltaY < 0 ? 0.8 : 1.25;
-    const next = Math.round(
-      Math.max(speedState.minWindow, Math.min(speedState.maxWindow, oldWindow * dir)));
-    if (next === oldWindow) return;
-
-    // 鼠标在时间轴中的相对位置（0 = 最左，1 = 最右）
-    let ratio = 1;
-    if (g && g.iw > 0) {
-      ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left - g.padL) / g.iw));
-    }
-
-    // 保持指针下的那个时刻不动：重新计算向左的偏移。
-    const pointerMinFromRight = oldWindow * (1 - ratio) + speedState.offsetMin;
-    const nextRatioFromRight = 1 - ratio;
-    speedState.windowMin = next;
-    speedState.offsetMin = clampSpeedOffset(pointerMinFromRight - next * nextRatioFromRight);
-
+    const changed = zoomAt(ev.deltaY < 0 ? 0.8 : 1.25, ratioAt(ev.clientX));
+    if (!changed) return;
     updateSpeedHint();
     renderSpeedChart();
   }, { passive: false });
 
+  /* ------------------------------------------------------------ 触摸（移动端） */
+
+  /**
+   * 触摸状态机：
+   *   单指 —— 拖动平移；
+   *   双指 —— 捏合缩放，同时用两指中点作为缩放锚点。
+   *
+   * 一旦进入双指，就保持捏合模式直到手指全部抬起，
+   * 避免捏合过程中某一指先离开而误判成拖动。
+   */
+  const touch = {
+    mode: null,          // null | 'pan' | 'pinch'
+    startX: 0,
+    startOffset: 0,
+    startDist: 0,
+    startWindow: 0,
+    anchorRatio: 0.5,
+    startAnchorMin: 0,
+  };
+
+  const distance = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const midpointX = (a, b) => (a.clientX + b.clientX) / 2;
+
+  const beginPinch = touches => {
+    const [a, b] = touches;
+    const mid = midpointX(a, b);
+    touch.mode = 'pinch';
+    touch.startDist = Math.max(1, distance(a, b));
+    touch.startWindow = speedState.windowMin;
+    touch.anchorRatio = ratioAt(mid);
+    // 锚点时刻相对「现在」的分钟偏移，捏合过程中保持不变。
+    touch.startAnchorMin =
+      speedState.offsetMin + speedState.windowMin * (1 - touch.anchorRatio);
+    speedState.pointerX = null;
+  };
+
+  canvas.addEventListener('touchstart', ev => {
+    if (ev.touches.length >= 2) {
+      ev.preventDefault();
+      beginPinch([ev.touches[0], ev.touches[1]]);
+      return;
+    }
+
+    if (ev.touches.length !== 1) return;
+    const g = speedState.geometry;
+    if (!g || g.iw <= 0) return;
+
+    touch.mode = 'pan';
+    touch.startX = ev.touches[0].clientX;
+    touch.startOffset = speedState.offsetMin;
+    speedState.pointerX = null;
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', ev => {
+    if (touch.mode === 'pinch') {
+      if (ev.touches.length < 2) return;
+      ev.preventDefault();
+
+      const [a, b] = ev.touches;
+      const scale = distance(a, b) / Math.max(1, touch.startDist);
+
+      // 手指张开 → scale > 1 → 窗口变短（放大）。
+      const next = Math.round(Math.max(
+        speedState.minWindow,
+        Math.min(speedState.maxWindow, touch.startWindow / scale)));
+
+      if (next !== speedState.windowMin) {
+        speedState.windowMin = next;
+        // 让锚点时刻留在两指中点下方。
+        speedState.offsetMin = clampSpeedOffset(
+          touch.startAnchorMin - next * (1 - touch.anchorRatio));
+        updateSpeedHint();
+      }
+      renderSpeedChart();
+      return;
+    }
+
+    if (touch.mode !== 'pan') return;
+    if (ev.touches.length !== 1) return;
+
+    // 阻止页面跟着上下滚动：图表区域内的横向拖动只用于平移时间轴。
+    ev.preventDefault();
+
+    const g = speedState.geometry;
+    if (!g || g.iw <= 0) return;
+
+    // 向右拖动 = 往过去看，所以 offset 增加。
+    const minutesPerPx = speedState.windowMin / g.iw;
+    const deltaMin = (ev.touches[0].clientX - touch.startX) * minutesPerPx;
+    speedState.offsetMin = clampSpeedOffset(touch.startOffset + deltaMin);
+    updateSpeedHint();
+    renderSpeedChart();
+  }, { passive: false });
+
+  const endTouch = ev => {
+    // 双指 → 单指：从捏合平滑过渡到拖动，不打断手势。
+    if (ev.touches.length === 1) {
+      touch.mode = 'pan';
+      touch.startX = ev.touches[0].clientX;
+      touch.startOffset = speedState.offsetMin;
+      return;
+    }
+
+    if (ev.touches.length === 0) {
+      touch.mode = null;
+      updateSpeedHint();
+      renderSpeedChart();
+    }
+  };
+
+  canvas.addEventListener('touchend', endTouch);
+  canvas.addEventListener('touchcancel', endTouch);
+
+  /* ------------------------------------------------------------ 指针（桌面拖拽） */
+
   // 拖拽平移：按住左键左右拖动浏览历史。
+  // 触摸设备交给上面的 touch 事件处理，这里跳过 pointerType === 'touch'，
+  // 否则一次触摸会同时触发 touch 与 pointer 两套逻辑，互相打架。
   canvas.addEventListener('pointerdown', ev => {
+    if (ev.pointerType === 'touch') return;
     if (ev.button !== 0) return;
     const g = speedState.geometry;
     if (!g || g.iw <= 0) return;
@@ -853,6 +1053,8 @@ function bindSpeedChart() {
   });
 
   canvas.addEventListener('pointermove', ev => {
+    if (ev.pointerType === 'touch') return;
+
     const rect = canvas.getBoundingClientRect();
     speedState.pointerX = ev.clientX - rect.left;
 
@@ -883,18 +1085,49 @@ function bindSpeedChart() {
   canvas.addEventListener('pointercancel', endDrag);
   canvas.addEventListener('lostpointercapture', endDrag);
 
-  canvas.addEventListener('pointerleave', () => {
+  canvas.addEventListener('pointerleave', ev => {
+    if (ev.pointerType === 'touch') return;
     if (speedState.dragging) return;
     speedState.pointerX = null;
     renderSpeedChart();
   });
 
-  // 双击复位到 24 小时并回到最新。
-  canvas.addEventListener('dblclick', () => {
-    speedState.windowMin = speedState.maxWindow;
-    speedState.offsetMin = 0;
-    updateSpeedHint();
-    renderSpeedChart();
+  // 双击复位（桌面）；移动端用下面的双指双击。
+  canvas.addEventListener('dblclick', resetView);
+
+  /* ------------------------------------------------------------ 双指双击（移动端复位） */
+
+  let lastTapAt = 0;
+  let tapMoved = false;
+  let tapStartX = 0;
+  let tapStartY = 0;
+
+  canvas.addEventListener('touchstart', ev => {
+    if (ev.touches.length !== 1) return;
+    tapMoved = false;
+    tapStartX = ev.touches[0].clientX;
+    tapStartY = ev.touches[0].clientY;
+  }, { passive: true });
+
+  canvas.addEventListener('touchmove', ev => {
+    if (ev.touches.length !== 1) { tapMoved = true; return; }
+    const dx = ev.touches[0].clientX - tapStartX;
+    const dy = ev.touches[0].clientY - tapStartY;
+    // 超过 8px 视为拖动，不再计为 tap，避免拖拽平移后误触发复位。
+    if (Math.hypot(dx, dy) > 8) tapMoved = true;
+  }, { passive: true });
+
+  canvas.addEventListener('touchend', ev => {
+    if (ev.touches.length !== 0 || ev.changedTouches.length !== 1) return;
+    if (tapMoved) return;
+
+    const now = Date.now();
+    if (now - lastTapAt < 320) {
+      lastTapAt = 0;
+      resetView();
+      return;
+    }
+    lastTapAt = now;
   });
 }
 
@@ -906,8 +1139,13 @@ function updateSpeedHint() {
   const windowMin = speedState.windowMin;
   const offsetMin = speedState.offsetMin;
 
+  // 手势文案区分设备：触摸设备上不存在滚轮。
+  const zoomWord = touchDevice() ? '双指缩放' : '滚轮缩放';
+  const panWord = '拖拽平移';
+  const resetWord = touchDevice() ? '双击复位' : '双击复位';
+
   if (windowMin >= 72 * 60 && offsetMin === 0) {
-    hint.textContent = '最近 72 小时 · 滚轮缩放 · 拖拽平移';
+    hint.textContent = `最近 72 小时 · ${zoomWord} · ${panWord}`;
     return;
   }
 
@@ -916,7 +1154,7 @@ function updateSpeedHint() {
     : `${windowMin} 分钟`;
 
   if (offsetMin === 0) {
-    hint.textContent = `最近 ${span} · 双击复位`;
+    hint.textContent = `最近 ${span} · ${resetWord}`;
     return;
   }
 
@@ -924,13 +1162,19 @@ function updateSpeedHint() {
   const endMs = speedState.now - offsetMin * 60000;
   const startMs = endMs - windowMin * 60000;
   const fmtT = ms => new Date(ms).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-  hint.textContent = `${fmtT(startMs)} – ${fmtT(endMs)} · ${span} · 双击复位`;
+  hint.textContent = `${fmtT(startMs)} – ${fmtT(endMs)} · ${span} · ${resetWord}`;
+}
+
+/** 是否触摸设备（用于提示文案选择“双指缩放”还是“滚轮缩放”）。 */
+function touchDevice() {
+  return (navigator.maxTouchPoints || 0) > 0 || window.matchMedia?.('(pointer: coarse)').matches;
 }
 
 bindPlanScroll();
 bindPager();
 bindSpeedChart();
 connectLive();
+// 运行时长每秒刷新一次；离线时 uptimeNowMs() 返回冻结值，不会继续增长。
 setInterval(updateUptime, 1000);
 setInterval(loadLogs, 10000);
 window.addEventListener('resize', () => { renderSpeedChart(); renderPlan(); });

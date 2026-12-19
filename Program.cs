@@ -146,12 +146,39 @@ app.Lifetime.ApplicationStarted.Register(() =>
 app.Lifetime.ApplicationStopping.Register(() =>
 {
     log.Info("APP", "Shutting down...");
+
+    // 关键顺序：先踢掉 WebSocket 长连接。
+    // 这些连接会一直挂在 Kestrel 的活跃请求里，主机要等它们结束才会真正退出；
+    // 浏览器不主动断开的话，进程就会卡在关闭阶段（命令行窗口假死）。
+    //
+    // 注意：这里不能用 GetAwaiter().GetResult() 阻塞 —— 回调运行在主机的关闭
+    // 路径上，而 CloseOutputAsync 需要 IO 线程完成，阻塞会与完成回调互等。
+    // 改为起一个独立任务并限时等待。
+    var closeTask = Task.Run(() => LiveSocket.CloseAllAsync(TimeSpan.FromSeconds(3)));
+
     orchestrator.Stop();
     try { cts.Cancel(); } catch { }
-    try { loopTask.Wait(TimeSpan.FromSeconds(20)); } catch { }
+
+    // 同步循环的收尾与 WebSocket 关闭并行进行，总等待上限 20 秒。
+    var waitAll = Task.WhenAll(closeTask, Task.Run(() => loopTask.Wait(TimeSpan.FromSeconds(20))));
+    if (!waitAll.Wait(TimeSpan.FromSeconds(25)))
+    {
+        log.Warn("APP", "Shutdown wait timed out; forcing exit.");
+    }
+
     data.PersistAll();
     engine.PersistIndexes();
     log.Info("APP", "Shutdown complete.");
+});
+
+app.Lifetime.ApplicationStopped.Register(() =>
+{
+    log.Info("APP", "Host stopped.");
+});
+
+app.Lifetime.ApplicationStopped.Register(() =>
+{
+    log.Info("APP", "Host stopped.");
 });
 
 try

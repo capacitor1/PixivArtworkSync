@@ -21,7 +21,6 @@ public sealed class SyncOutcome
 /// <summary>
 /// 单作者同步：profile/list、图片/动图、小说。
 /// 小说是否更新看正文 TXT 的 SHA256；API JSON 的 SHA256 仅决定旧 JSON 是否归档。
-/// 相对 FPBD 修正了下载弃元、profile 重复请求、坏缓存与作者目录错位。
 /// </summary>
 public sealed class SyncEngine
 {
@@ -192,8 +191,24 @@ public sealed class SyncEngine
         {
             ct.ThrowIfCancellationRequested();
 
-            if (_downloadedIllusts.Contains(workId) || ignored.Contains(workId))
+            if (ignored.Contains(workId))
             {
+                knownDownloaded++;
+                continue;
+            }
+
+            // 索引是「已确认完成」的唯一无条件证据：命中即跳过，不回查磁盘。
+            if (_downloadedIllusts.Contains(workId))
+            {
+                knownDownloaded++;
+                continue;
+            }
+
+            // 索引未命中时，按磁盘状态判断是否需要下载。
+            if (CheckExistingFiles(saveFolder, workId) == DiskState.Complete)
+            {
+                _downloadedIllusts.Add(workId);
+                PersistIndexes();
                 knownDownloaded++;
                 continue;
             }
@@ -257,20 +272,23 @@ public sealed class SyncEngine
         if (illust?["body"] is null) return false;
 
         var body = illust["body"]!;
-        var aiType = body["aiType"]?.GetValue<int>() ?? 0;
-        if (aiType > 0 && !_settings.Current.NeedAI)
+
+        // aiType：0 = 历史作品回填（未标注），1 = 明确非 AI，2 = 明确 AI 生成。
+        // 只有 2 才算 AI 作品。
+        var aiType = WorkMeta.ReadInt(body, "aiType");
+
+        if (aiType == Constants.AiTypeGenerated && !_settings.Current.NeedAI)
         {
             ignored.Add(workId);
             return false;
         }
 
-        // 与 FPBD 一致：写回原始 JSON 的规范化序列化结果（哈希兼容）。
+        // 写回原始 JSON 的规范化序列化结果（哈希兼容）。
         var jsonBytes = JsonFile.SerializePixivBytes(illust);
         if (!File.Exists(jsonPath))
             await File.WriteAllBytesAsync(jsonPath, jsonBytes, ct);
 
         // 作品类型以 API 的 illustType 为准：0=插画, 1=漫画, 2=动图(ugoira)。
-        // 旧实现靠 URL 里是否含 "_ugoira0" 来猜，属于不可靠的特征匹配。
         var illustType = body["illustType"]?.GetValue<int>() ?? (isManga ? 1 : 0);
         var kind = illustType switch
         {
@@ -309,10 +327,12 @@ public sealed class SyncEngine
 
             var zipUrl = meta["body"]!["originalSrc"]!.GetValue<string>();
             var zipName = GetFileNameFromUrl(zipUrl, $"{workId}.zip");
-            bytesOnDisk = await _download.DownloadAsync(zipUrl, Path.Combine(saveFolder, zipName), ct);
+            var zipResult = await _download.DownloadAsync(zipUrl, Path.Combine(saveFolder, zipName), ct);
 
-            // 动图没有可直接展示的静态原图；帧数来自 ugoira_meta.frames。
-            // 这里记下 zip 相对路径，前端据此解压播放。
+            // 取消或失败：不写索引，下次启动继续续传。
+            if (!zipResult.Ok) return false;
+
+            bytesOnDisk = zipResult.Bytes;
             previewName = zipName;
         }
         else
@@ -324,8 +344,8 @@ public sealed class SyncEngine
             var prefix = url[..(url.LastIndexOf('/') + 1)];
 
             // 分页并发下载（由 DownloadService 的全局信号量限流），
-            // 相比 FPBD 的“弃元伪并发”，这里是可等待、可感知失败的真正并发。
-            var pageTasks = new Task<long>[pageCount];
+            // 是可等待、可感知失败的真正并发。
+            var pageTasks = new Task<DownloadResult>[pageCount];
             for (var page = 0; page < pageCount; page++)
             {
                 var fileName = $"{workId}_p{page}.{extension}";
@@ -334,7 +354,15 @@ public sealed class SyncEngine
             }
 
             var results = await Task.WhenAll(pageTasks);
-            bytesOnDisk += results.Sum();
+
+            // 任何一页失败都不能把作品标记为完成 —— 否则该作品永久残留半成品。
+            if (results.Any(r => !r.Ok))
+            {
+                _log.Warn("SYNC", $"Illust {workId} incomplete; will retry next run.");
+                return false;
+            }
+
+            bytesOnDisk += results.Sum(r => r.Bytes);
             previewName = $"{workId}_p0.{extension}";
         }
 
@@ -347,16 +375,32 @@ public sealed class SyncEngine
             Kind = kind,
             AuthorId = author.UserId,
             AuthorName = authorName,
-            Title = body["illustTitle"]?.GetValue<string>() ?? body["title"]?.GetValue<string>(),
+            AuthorAccount = WorkMeta.Str(body["userAccount"]),
+            Title = WorkMeta.Str(body["illustTitle"]) ?? WorkMeta.Str(body["title"]),
+            Comment = WorkMeta.ReadComment(body),
+            Description = WorkMeta.ReadDescription(body),
+            PublishedAtMs = WorkMeta.ReadPublishedAtMs(body),
+            UploadedAtMs = WorkMeta.ReadUploadedAtMs(body),
             PageCount = body["pageCount"]?.GetValue<int>() ?? 1,
             Width = body["width"]?.GetValue<int>() ?? 0,
             Height = body["height"]?.GetValue<int>() ?? 0,
-            XRestrict = body["xRestrict"]?.GetValue<int>() ?? 0,
+            XRestrict = WorkMeta.ReadInt(body, "xRestrict"),
+            IllustType = illustType,
+            AiType = aiType,
+            IsAi = aiType == Constants.AiTypeGenerated,
+            BookmarkCount = WorkMeta.ReadInt(body, "bookmarkCount"),
+            LikeCount = WorkMeta.ReadInt(body, "likeCount"),
+            ViewCount = WorkMeta.ReadInt(body, "viewCount"),
+            CommentCount = WorkMeta.ReadInt(body, "commentCount"),
+            SeriesTitle = WorkMeta.ReadSeriesTitle(body),
+            SeriesPrevId = WorkMeta.ReadSeriesPrevId(body),
+            SeriesNextId = WorkMeta.ReadSeriesNextId(body),
             PreviewPath = ToRelative(Path.Combine(saveFolder, previewName)),
             JsonPath = ToRelative(jsonPath),
             Bytes = bytesOnDisk,
             Changed = false,
-            Tags = ReadTags(body),
+            Tags = WorkMeta.ReadTags(body),
+            TagDetails = WorkMeta.ReadTagDetails(body),
         });
 
         return true;
@@ -445,13 +489,21 @@ public sealed class SyncEngine
 
         var body = novel["body"]!;
         var content = body["content"]?.GetValue<string>() ?? string.Empty;
-        var contentHash = BackupHelper.Sha256Hex(System.Text.Encoding.UTF8.GetBytes(content));
+        var contentBytes = System.Text.Encoding.UTF8.GetBytes(content);
+        var contentHash = BackupHelper.Sha256Hex(contentBytes);
+
+        // 关键：更新前先读出上一版正文。归档目录的 txt 会被原地覆盖，
+        // 覆盖之后就再也拿不到旧内容了 —— 而 diff 与历史条目都依赖它。
+        var previousText = File.Exists(textPath)
+            ? await File.ReadAllTextAsync(textPath, ct)
+            : null;
 
         var bytes = JsonFile.SerializePixivBytes(novel);
         var apiHash = BackupHelper.Sha256Hex(bytes);
 
         state.NovelHashes.TryGetValue(id, out var stateHash);
 
+        // 归档目录仍然按原逻辑写（本地文件保持“最新版”语义）。
         // API 哈希只决定是否归档；是否更新看正文 TXT。
         var outcome = NovelChangeDetector.Apply(indexPath, textPath, content, bytes, apiHash, contentHash, stateHash);
 
@@ -464,9 +516,39 @@ public sealed class SyncEngine
         // 元数据变化不算更新：不写 updates，不重下封面。
         if (outcome == NovelOutcome.Skipped) return outcome;
 
-        var coverUrl = body["coverUrl"]?.GetValue<string>();
+        var coverUrl = WorkMeta.Str(body["coverUrl"]);
         if (!string.IsNullOrEmpty(coverUrl))
-            await _download.DownloadAsync(coverUrl, coverPath, ct);
+        {
+            var coverResult = await _download.DownloadAsync(coverUrl, coverPath, ct);
+
+            // 被取消时封面可能是半成品，不要写进 CAS 快照。
+            if (!coverResult.Ok)
+                _log.Warn("SYNC", $"Novel {novelId} cover incomplete; skipping snapshot.");
+        }
+
+        // ---------------------------------------------------------- CAS 快照
+        // updates 里的历史条目必须能还原「当时那一版」，所以正文 / JSON / 封面
+        // 都各存一份内容寻址副本；它们与归档目录的当前文件互不影响。
+        var textCas = _data.NovelCas.Put(contentBytes);
+
+        var jsonCas = _data.NovelCas.Put(bytes);
+
+        string? coverCas = null;
+        // 只有「没有 .down 标记」的封面才算完整。
+        if (File.Exists(coverPath) && !File.Exists(coverPath + ".down"))
+        {
+            coverCas = _data.NovelCas.Put(await File.ReadAllBytesAsync(coverPath, ct));
+        }
+
+        // 只有「内容更新」且确实存在上一版、且两版不同才计算 diff。
+        string? diffCas = null;
+        if (outcome == NovelOutcome.Changed
+            && previousText is not null
+            && !string.Equals(previousText, content, StringComparison.Ordinal))
+        {
+            var diff = NovelDiff.Compute(previousText, content);
+            diffCas = _data.NovelCas.Put(diff.ToUtf8Bytes());
+        }
 
         _data.RecordDailyUpdate(new DailyUpdateItem
         {
@@ -474,16 +556,33 @@ public sealed class SyncEngine
             Kind = Constants.KindNovel,
             AuthorId = author.UserId,
             AuthorName = authorName,
-            Title = body["title"]?.GetValue<string>(),
+            AuthorAccount = WorkMeta.Str(body["userAccount"]),
+            Title = WorkMeta.Str(body["title"]),
+            Comment = WorkMeta.ReadComment(body),
+            Description = WorkMeta.ReadDescription(body),
+            PublishedAtMs = WorkMeta.ReadPublishedAtMs(body),
+            UploadedAtMs = WorkMeta.ReadUploadedAtMs(body),
             PageCount = 0,
-            XRestrict = body["xRestrict"]?.GetValue<int>() ?? 0,
+            XRestrict = WorkMeta.ReadInt(body, "xRestrict"),
+            BookmarkCount = WorkMeta.ReadInt(body, "bookmarkCount"),
+            LikeCount = WorkMeta.ReadInt(body, "likeCount"),
+            ViewCount = WorkMeta.ReadInt(body, "viewCount"),
+            CommentCount = WorkMeta.ReadInt(body, "commentCount"),
+            SeriesTitle = WorkMeta.ReadSeriesTitle(body),
+            SeriesPrevId = WorkMeta.ReadSeriesPrevId(body),
+            SeriesNextId = WorkMeta.ReadSeriesNextId(body),
             PreviewPath = ToRelative(coverPath),
             CoverPath = ToRelative(coverPath),
             JsonPath = ToRelative(indexPath),
-            // 小说体积以正文 TXT 的长度为准（封面图不计入）。
-            Bytes = File.Exists(textPath) ? new FileInfo(textPath).Length : 0,
+            // 小说体积以正文长度为准（封面图不计入）。
+            Bytes = contentBytes.Length,
             Changed = outcome == NovelOutcome.Changed,
-            Tags = null,
+            Tags = WorkMeta.ReadTags(body),
+            TagDetails = WorkMeta.ReadTagDetails(body),
+            TextUrl = CasStore.ToUrl(textCas),
+            JsonUrl = CasStore.ToUrl(jsonCas),
+            CoverUrl = coverCas is null ? null : CasStore.ToUrl(coverCas),
+            DiffUrl = diffCas is null ? null : CasStore.ToUrl(diffCas),
         });
 
         return outcome;
@@ -565,20 +664,63 @@ public sealed class SyncEngine
         _data.PersistDatabase();
     }
 
-    private static List<string>? ReadTags(JsonNode body)
-    {
-        if (body["tags"]?["tags"] is not JsonArray array) return null;
-        var tags = new List<string>();
-        foreach (var node in array)
-        {
-            var tag = node?["tag"]?.GetValue<string>();
-            if (!string.IsNullOrEmpty(tag)) tags.Add(tag);
-        }
-        return tags.Count == 0 ? null : tags;
-    }
-
     private string ToRelative(string fullPath)
         => Path.GetRelativePath(_data.SaveBasePath, fullPath).Replace('\\', '/');
+
+    /// <summary>作品在磁盘上的状态。</summary>
+    private enum DiskState
+    {
+        /// <summary>文件不存在，需要下载。</summary>
+        Missing,
+
+        /// <summary>文件存在且没有 .down，视为已完成。</summary>
+        Complete,
+
+        /// <summary>存在 .down，需要续传或重下。</summary>
+        Incomplete,
+    }
+
+    /// <summary>
+    /// 检查作品在磁盘上的状态。只有三种判定，没有其他分支：
+    ///
+    ///   1. 文件存在、没有 .down            → 已完成
+    ///   2. 文件不存在                       → 未下载
+    ///   3. 文件与 .down 都存在              → 未完成：
+    ///        · 文件长度 &lt; 记录的总长        → 下到一半
+    ///        · 文件长度 == 记录的总长        → 下完了但 .down 没删
+    ///        · 文件长度 &gt; 记录的总长        → 文件损坏
+    ///        · .down 为空 / 字段缺失         → 文件损坏
+    ///
+    /// 后三种都返回 Incomplete，交给下载器决定续传还是重下。
+    /// </summary>
+    private static DiskState CheckExistingFiles(string saveFolder, uint workId)
+    {
+        try
+        {
+            // 插画 / 漫画：{id}_p0.* 是首屏，必然随作品一起下载。
+            var page = Directory.EnumerateFiles(saveFolder, $"{workId}_p0.*").FirstOrDefault();
+
+            // 动图：只有 zip 一个主体文件。
+            if (page is null)
+                page = Directory.EnumerateFiles(saveFolder, $"{workId}*.zip").FirstOrDefault();
+
+            if (page is null) return DiskState.Missing;
+
+            var downPath = page + DownSuffix;
+
+            // 规则 1：文件存在且没有 .down → 已完成。
+            if (!File.Exists(downPath)) return DiskState.Complete;
+
+            // 规则 3：两者都存在 → 一律未完成（残缺 / 刚下完 / 损坏都由下载器核对）。
+            return DiskState.Incomplete;
+        }
+        catch
+        {
+            return DiskState.Missing;
+        }
+    }
+
+    private const string DownSuffix = ".down";
 
     private static string GetExtension(string url)
     {

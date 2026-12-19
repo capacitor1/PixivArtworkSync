@@ -25,7 +25,6 @@
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;flex-wrap:wrap">
       <div>
         <h2 style="margin:0;font-size:22px;letter-spacing:-.4px">作者数据库</h2>
-        <p class="small muted" style="margin:3px 0 0">增删改作者、调整优先级（0–10，越高越频繁）。</p>
       </div>
       <div class="spacer" style="flex:1"></div>
       <button class="btn" id="run-now">立即同步</button>
@@ -63,7 +62,7 @@
         </table>
       </div>
 
-      <div id="empty" class="empty" style="display:none">还没有作者，点击右上角“添加作者”。</div>
+      <div id="empty" class="empty" style="display:none">暂无作者</div>
 
       <div id="author-pager-bar" style="display:none;align-items:center;gap:16px;padding:10px 16px 14px;border-top:1px solid var(--line);flex-wrap:wrap">
         <button class="btn sm" id="author-show-all">显示所有</button>
@@ -79,7 +78,7 @@
     </div>
 
     <div class="card" style="margin-top:16px">
-      <div class="card-head"><span class="card-title">运行设置（只读）</span></div>
+      <div class="card-head"><span class="card-title">运行设置</span></div>
       <div id="settings" class="small muted"></div>
     </div>
   </div>
@@ -240,7 +239,7 @@ function renderAuthors() {
   rows.textContent = '';
 
   if (!total) {
-    $('empty').textContent = authors.length ? '没有匹配的作者' : '还没有作者，点击右上角“添加作者”。';
+    $('empty').textContent = authors.length ? '没有匹配的作者' : '暂无作者';
     $('empty').style.display = '';
     return;
   }
@@ -310,7 +309,7 @@ async function runAuthor(a) {
 function editAuthor(a) {
   const input = el('input', { type: 'number', min: '0', max: '10', value: String(a.priority) });
   const enabled = el('input', { type: 'checkbox', checked: a.enabled ? 'checked' : null });
-  const note = el('input', { type: 'text', value: a.note || '', placeholder: '备注（可选）' });
+  const note = el('input', { type: 'text', value: a.note || '', placeholder: '备注' });
   const novelsOpts = [
     ['', '跟随全局'], ['true', '启用'], ['false', '禁用']
   ];
@@ -322,7 +321,7 @@ function editAuthor(a) {
       el('p', { class: 'small muted', style: 'margin:2px 0 12px' }, `#${a.userId}`),
       el('div', { class: 'field' },
         el('label', {}, '作者名'),
-        el('div', { class: 'readonly-name' }, a.name || '（同步后自动获取）')),
+        el('div', { class: 'readonly-name' }, a.name || '—')),
       el('div', { class: 'field' }, el('label', {}, '优先级（0–10）'), input),
       el('div', { class: 'field' }, el('label', {}, '小说同步'), novels),
       el('div', { class: 'field' }, el('label', {}, '备注'), note),
@@ -357,7 +356,7 @@ function addAuthorModal() {
   const dlg = el('dialog', {},
     el('div', { class: 'dlg-body' },
       el('h3', {}, '添加作者'),
-      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, '支持 https://www.pixiv.net/users/123 形式。作者名由作者本人决定，同步后自动获取。'),
+      el('p', { class: 'small muted', style: 'margin:2px 0 16px' }, '支持用户 ID 或主页链接。'),
       el('div', { class: 'field' }, el('label', {}, '用户 ID / 链接'), id),
       el('div', { class: 'field' }, el('label', {}, '优先级（0–10）'), priority)),
     el('div', { class: 'dlg-foot' },
@@ -396,7 +395,7 @@ function removeAuthor(a) {
     el('div', { class: 'dlg-body' },
       el('h3', {}, '删除作者？'),
       el('p', { class: 'small muted', style: 'margin:8px 0 0' },
-        `将从作者列表与同步数据库中移除「${a.name || a.userId}」。已下载的本地文件不会被删除。`)),
+        `将从列表与同步数据库中移除「${a.name || a.userId}」。本地文件不会被删除。`)),
     el('div', { class: 'dlg-foot' },
       el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
       el('button', { class: 'btn danger', onclick: async () => {

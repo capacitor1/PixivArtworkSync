@@ -31,6 +31,13 @@ public static class WireProtocol
     public const ushort CmdPong = 0x8005;
     public const ushort CmdError = 0x8FFF;
 
+    /// <summary>
+    /// 轻量状态帧：只含高频变化的字段（活动状态、实时速度、计数），
+    /// 体积小、推送频率高；计划泳道等重数据仍走 CmdStatusResponse。
+    /// </summary>
+    public const ushort CmdFastStatusRequest = 0x0007;
+    public const ushort CmdFastStatusResponse = 0x8007;
+
     /// <summary>客户端握手：第 1 字节为能力位。bit0 = 支持 deflate-raw 解压。</summary>
     public const ushort CmdHello = 0x0006;
     public const ushort CmdHelloAck = 0x8006;

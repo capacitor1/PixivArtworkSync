@@ -1,0 +1,1 @@
+pwsh ./publish.ps1

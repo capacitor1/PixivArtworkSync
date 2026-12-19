@@ -39,8 +39,17 @@ public static class WebEndpoints
                 .OrderByDescending(i => i.DownloadedAtMs)
                 .Select(i => new ArtworkCardDto(
                     i.WorkId, i.Kind, i.AuthorId, i.AuthorName, i.Title, i.PageCount, i.XRestrict,
-                    FileUrl(i.PreviewPath, basePath),
-                    i.Bytes, i.Changed, i.DownloadedAtMs, i.Tags, i.Width, i.Height))
+                    // 动图的 PreviewPath 是 zip，不能作为 <img> 的 src，交给 Ugoira 播放器。
+                    // 小说优先用 CAS 快照封面，避免历史条目显示成最新封面。
+                    i.Kind == Constants.KindUgoira
+                        ? null
+                        : i.Kind == Constants.KindNovel
+                            ? CasUrl(basePath, i.CoverUrl) ?? FileUrl(i.PreviewPath, basePath)
+                            : FileUrl(i.PreviewPath, basePath),
+                    i.Bytes, i.Changed, i.DownloadedAtMs, i.Tags, i.Width, i.Height,
+                    i.Kind == Constants.KindUgoira ? ReadUgoiraInfo(data, i, basePath) : null,
+                    i.Comment,
+                    i.PublishedAtMs))
                 .ToList();
 
             return Results.Ok(new { date = target, items });
@@ -56,15 +65,42 @@ public static class WebEndpoints
 
             var isNovel = kind == Constants.KindNovel;
             var pages = isNovel ? [] : ReadIllustPages(data, item, basePath);
-            var novel = isNovel ? ReadNovelInfo(data, item) : null;
+            var novel = isNovel ? ReadNovelInfo(data, item, basePath) : null;
             var ugoira = kind == Constants.KindUgoira ? ReadUgoiraInfo(data, item, basePath) : null;
+
+            // 小说封面优先用 CAS 快照：归档目录里的封面会被同一天之后的更新覆盖，
+            // 用快照才能保证「打开旧条目看到旧封面」。
+            var novelCover = isNovel
+                ? CasUrl(basePath, item.CoverUrl) ?? FileUrl(item.CoverPath, basePath)
+                : FileUrl(item.CoverPath, basePath);
+
+            // 原始 JSON 对小说同样优先走 CAS（历史条目需要当时的 JSON）。
+            var jsonUrl = isNovel
+                ? CasUrl(basePath, item.JsonUrl) ?? FileUrl(item.JsonPath, basePath)
+                : FileUrl(item.JsonPath, basePath);
 
             return Results.Ok(new ArtworkDetailDto(
                 item.WorkId, item.Kind, item.AuthorId, item.AuthorName, item.XRestrict, item.Title, item.PageCount,
                 item.DownloadedAtMs, item.Changed, item.Tags, pages, novel?.Text,
-                FileUrl(item.CoverPath, basePath),
-                FileUrl(item.JsonPath, basePath),
-                novel, ugoira));
+                novelCover,
+                jsonUrl,
+                novel, ugoira,
+                item.AuthorAccount,
+                item.Comment,
+                item.Description,
+                item.PublishedAtMs,
+                item.UploadedAtMs,
+                item.IllustType,
+                item.AiType,
+                item.IsAi,
+                item.BookmarkCount,
+                item.LikeCount,
+                item.ViewCount,
+                item.CommentCount,
+                item.SeriesTitle,
+                item.SeriesPrevId,
+                item.SeriesNextId,
+                item.TagDetails));
         });
 
         // 作者主页（公开接口）：从本地已保存的 profile.json / list.json 读取，
@@ -111,6 +147,27 @@ public static class WebEndpoints
             var full = SafeResolve(data.SaveBasePath, p);
             if (full is null || !File.Exists(full)) return Results.NotFound();
             return Results.File(full, ContentTypeFor(full), enableRangeProcessing: true);
+        });
+
+        // 小说数据库（CAS）：按 SHA256 哈希取回不可变内容。
+        //
+        // 只有一个参数 p（同时接受 h / hash 别名），既支持裸哈希也支持
+        // cas://<sha256> 形式，方便前端直接拿 updates 里的值来请求。
+        //
+        // 内容类型由文件头嗅探，因此正文（文本）、原始 JSON、封面（图片）
+        // 都能用同一个接口返回，不需要前端区分。
+        api.MapGet("/noveldb", (string? p, string? h, string? hash, AppData data) =>
+        {
+            var sha = CasStore.ParseUrl(p) ?? CasStore.ParseUrl(h) ?? CasStore.ParseUrl(hash);
+            if (sha is null) return Results.BadRequest(new { error = "invalid_hash" });
+
+            var full = data.NovelCas.ResolvePath(sha);
+            if (full is null) return Results.NotFound(new { error = "not_found" });
+
+            // 内容不可变，允许浏览器长缓存。
+            return Results.File(full, CasStore.SniffContentType(full),
+                enableRangeProcessing: false,
+                lastModified: new DateTimeOffset(File.GetLastWriteTimeUtc(full), TimeSpan.Zero));
         });
 
         // ---------------------------------------------------------------- admin auth
@@ -301,6 +358,16 @@ public static class WebEndpoints
 
     private static string? FileUrl(string? relative, string basePath = "/")
         => string.IsNullOrEmpty(relative) ? null : JoinPath(basePath, "api/file") + "?p=" + Uri.EscapeDataString(relative);
+
+    /// <summary>
+    /// 把 updates 里记录的 cas://&lt;sha256&gt; 引用转成可访问的 API 地址。
+    /// 无值或格式非法时返回 null，调用方会退回归档目录路径。
+    /// </summary>
+    private static string? CasUrl(string basePath, string? casRef)
+    {
+        var sha = CasStore.ParseUrl(casRef);
+        return sha is null ? null : JoinPath(basePath, "api/noveldb") + "?p=" + sha;
+    }
 
     private static LaneDto ToLane(LaneState l) => new(
         Math.Round(l.IntervalMs, 2), Math.Round(l.BaseIntervalMs, 2), l.NextDueAtMs, l.LastRunAtMs,
@@ -611,53 +678,79 @@ public static class WebEndpoints
             Bool(body?["isFollowed"]));
     }
 
-    private static NovelInfoDto? ReadNovelInfo(AppData data, DailyUpdateItem item)
+    private static NovelInfoDto? ReadNovelInfo(AppData data, DailyUpdateItem item, string basePath)
     {
-        if (item.JsonPath is null) return null;
+        // 优先读 CAS 快照：归档目录的 txt / json 会被后续更新原地覆盖，
+        // 只有 CAS 里的那一份才是「本条 updates 记录对应」的版本。
+        string? text = null;
 
-        var dir = Path.GetDirectoryName(item.JsonPath);
-        if (string.IsNullOrEmpty(dir)) return null;
+        var textCas = data.NovelCas.ReadText(CasStore.ParseUrl(item.TextUrl));
+        if (textCas is not null)
+        {
+            text = textCas;
+        }
+        else if (item.JsonPath is not null)
+        {
+            // 兜底：老条目没有 CAS 引用时，退回读归档目录的 txt。
+            var dir = Path.GetDirectoryName(item.JsonPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                var textPath = Path.Combine(data.SaveBasePath, dir, item.WorkId + ".txt");
+                if (File.Exists(textPath)) text = File.ReadAllText(textPath);
+            }
+        }
 
-        var jsonPath = Path.Combine(data.SaveBasePath, item.JsonPath);
-        var textPath = Path.Combine(data.SaveBasePath, dir, item.WorkId + ".txt");
-
-        string? text = File.Exists(textPath) ? File.ReadAllText(textPath) : null;
         string? description = null;
         string? seriesTitle = null;
         var tags = new List<string>();
 
-        if (File.Exists(jsonPath))
+        // JSON 同样优先取 CAS 快照。
+        string? jsonText = null;
+        var jsonCasPath = data.NovelCas.ResolvePath(CasStore.ParseUrl(item.JsonUrl));
+        if (jsonCasPath is not null)
+        {
+            try { jsonText = File.ReadAllText(jsonCasPath); }
+            catch { jsonText = null; }
+        }
+
+        if (jsonText is null && item.JsonPath is not null)
+        {
+            var jsonPath = Path.Combine(data.SaveBasePath, item.JsonPath);
+            if (File.Exists(jsonPath))
+            {
+                try { jsonText = File.ReadAllText(jsonPath); }
+                catch { jsonText = null; }
+            }
+        }
+
+        if (jsonText is not null)
         {
             try
             {
-                var body = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(jsonPath))?["body"];
+                var body = System.Text.Json.Nodes.JsonNode.Parse(jsonText)?["body"];
                 if (body is not null)
                 {
-                    text ??= body["content"]?.GetValue<string>();
-                    description = body["description"]?.GetValue<string>();
-                    seriesTitle = body["seriesNavData"]?["title"]?.GetValue<string>()
-                                  ?? body["seriesTitle"]?.GetValue<string>();
+                    text ??= WorkMeta.Str(body["content"]);
+                    description = WorkMeta.ReadDescription(body);
+                    seriesTitle = WorkMeta.ReadSeriesTitle(body);
 
-                    if (body["tags"]?["tags"] is System.Text.Json.Nodes.JsonArray arr)
-                    {
-                        foreach (var node in arr)
-                        {
-                            var tag = node?["tag"]?.GetValue<string>();
-                            if (!string.IsNullOrEmpty(tag)) tags.Add(tag);
-                        }
-                    }
+                    var details = WorkMeta.ReadTagDetails(body);
+                    if (details is not null) tags.AddRange(details.Select(t => t.Name));
                 }
             }
             catch
             {
-                // 原始 JSON 损坏时仍然返回已存在的 txt
+                // 原始 JSON 损坏时仍然返回已存在的正文
             }
         }
 
         if (string.IsNullOrEmpty(text)) return null;
 
         return new NovelInfoDto(text, text.Length, description, seriesTitle,
-            tags.Count == 0 ? null : tags);
+            tags.Count == 0 ? null : tags,
+            item.TextUrl,
+            CasUrl(basePath, item.TextUrl),
+            CasUrl(basePath, item.DiffUrl));
     }
 }
 

@@ -6,12 +6,38 @@ using PixivArtworkSync.Config;
 namespace PixivArtworkSync.Core;
 
 /// <summary>
+/// 单文件下载结果。
+///
+/// 必须区分「跳过」与「失败」：调用方据此决定是否把作品计入已下载索引。
+/// 把中断的半成品当成完成，会导致该作品再也不会被重试。
+/// </summary>
+public readonly record struct DownloadResult(bool Ok, long Bytes)
+{
+    /// <summary>本地已存在完整文件，无需下载。</summary>
+    public static DownloadResult Skipped => new(true, 0);
+
+    /// <summary>被取消、404 或出错：文件不完整，下次必须重试。</summary>
+    public static DownloadResult Failed => new(false, 0);
+
+    /// <summary>本次实际写入的字节数。</summary>
+    public long Length => Bytes;
+}
+
+/// <summary>
 /// 文件下载器。Pixiv 不返回 ETag，断点续传用 Range + If-Range(Last-Modified)；
 /// 206 时校验 Last-Modified 与 Content-Range 总长，不一致就从零重下。
+///
+/// 完成语义：
+///   下载成功 → 删除 .down。因此「文件存在且没有 .down」就是完整的直接证据。
+///   .down 只保存续传所需的校验数据（lastModified / etag / totalLength），
+///   下载过程中的任何状态都不写到别处。
 /// </summary>
 public sealed class DownloadService
 {
     private const int BufferSize = 256 * 1024;
+
+    /// <summary>续传状态文件后缀。仅下载中存在，成功后删除。</summary>
+    private const string DownSuffix = ".down";
 
     private readonly HttpClient _client;
     private readonly LogService _log;
@@ -33,7 +59,9 @@ public sealed class DownloadService
 
         _client = new HttpClient(new SocketsHttpHandler
         {
-            AutomaticDecompression = DecompressionMethods.All,
+            // 二进制文件必须原样落盘：一旦开启自动解压，.NET 会移除 Content-Length，
+            // 既无法校验完整性，也可能改写数据本身。
+            AutomaticDecompression = DecompressionMethods.None,
             MaxConnectionsPerServer = concurrency * 2,
             ConnectTimeout = TimeSpan.FromSeconds(20),
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
@@ -46,16 +74,23 @@ public sealed class DownloadService
         _client.DefaultRequestHeaders.Referrer = new Uri("https://www.pixiv.net/");
     }
 
-    /// <summary>下载单个文件。返回本次实际写入的字节数（跳过或 404 返回 0）。</summary>
-    public async Task<long> DownloadAsync(string url, string savePath, CancellationToken ct)
+    /// <summary>
+    /// 下载单个文件。
+    ///
+    /// 服务器返回什么就原样写什么，不做任何解压或格式推断。
+    /// 只有拿到 Content-Length 时才用它校验字节数；没有 Content-Length
+    /// 只记录一条 WARN，数据流正常结束即视为完成。
+    /// </summary>
+    public async Task<DownloadResult> DownloadAsync(string url, string savePath, CancellationToken ct)
     {
-        if (File.Exists(savePath) && !File.Exists(savePath + ".down"))
-            return 0;
+        // 文件已存在且没有 .down：上一次下载已确认成功，无需重复下载。
+        if (File.Exists(savePath) && !File.Exists(savePath + DownSuffix))
+            return DownloadResult.Skipped;
 
         // 同一路径只允许一个写入者
         lock (_activeGate)
         {
-            if (!_active.Add(savePath)) return 0;
+            if (!_active.Add(savePath)) return DownloadResult.Skipped;
         }
 
         try
@@ -78,12 +113,12 @@ public sealed class DownloadService
         }
     }
 
-    private async Task<long> DownloadCoreAsync(string url, string savePath, CancellationToken ct)
+    private async Task<DownloadResult> DownloadCoreAsync(string url, string savePath, CancellationToken ct)
     {
         var dir = Path.GetDirectoryName(savePath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        var downPath = savePath + ".down";
+        var downPath = savePath + DownSuffix;
         var retry429 = 3000;
 
         while (!ct.IsCancellationRequested)
@@ -92,6 +127,22 @@ public sealed class DownloadService
             {
                 var meta = ResumeMetadata.Load(downPath, savePath);
                 var offset = meta.Offset;
+
+                // 上次请求没有 Content-Length：无法判断续传位置是否可信，彻底重下。
+                if (File.Exists(downPath) && !meta.HasContentLength)
+                {
+                    TryDelete(savePath);
+                    TryDelete(downPath);
+                    offset = 0;
+                    meta = new ResumeMetadata();
+                }
+
+                // 「刚下完但 .down 没来得及删」：长度与记录相符即视为完成。
+                if (meta.HasContentLength && offset == meta.TotalLength)
+                {
+                    TryDelete(downPath);
+                    return new DownloadResult(true, offset);
+                }
 
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 if (offset > 0)
@@ -115,7 +166,8 @@ public sealed class DownloadService
                     case HttpStatusCode.NotFound:
                         _log.Warn("DL", $"HTTP 404: {url}");
                         TryDelete(downPath);
-                        return 0;
+                        TryDelete(savePath);
+                        return DownloadResult.Failed;
 
                     case HttpStatusCode.RequestedRangeNotSatisfiable:
                         TryDelete(savePath);
@@ -127,12 +179,27 @@ public sealed class DownloadService
                 {
                     // 服务器不支持 Range 或文件已变更：完整重下
                     var newMeta = ResumeMetadata.FromResponse(response);
+
+                    // 无 Content-Length 时同样落盘记录，用于标记「这份数据无法续传」。
                     newMeta.Save(downPath);
 
-                    await using var fs = OpenWrite(savePath, append: false);
-                    var written = await CopyToAsync(response, fs, ct);
+                    long written;
+                    await using (var fs = OpenWrite(savePath, append: false))
+                    {
+                        written = await CopyToAsync(response, fs, ct);
+                    }
+
+                    // 只有明确给出 Content-Length 时才校验字节数。
+                    if (newMeta.HasContentLength && written != newMeta.TotalLength)
+                    {
+                        _log.Warn("DL", $"`{Path.GetFileName(savePath)}` incomplete " +
+                                        $"({written}/{newMeta.TotalLength}); keeping .down for resume");
+                        return DownloadResult.Failed;
+                    }
+
+                    // 数据已原样写入磁盘，视为完成。
                     TryDelete(downPath);
-                    return written;
+                    return new DownloadResult(true, written);
                 }
 
                 if (response.StatusCode == HttpStatusCode.PartialContent)
@@ -145,26 +212,44 @@ public sealed class DownloadService
                         continue;
                     }
 
-                    await using var fs = OpenWrite(savePath, append: true);
-                    var written = await CopyToAsync(response, fs, ct);
+                    // 206 的总长来自 Content-Range。
+                    var expected = response.Content.Headers.ContentRange?.Length ?? 0;
+
+                    var baseOffset = meta.Offset;
+                    long written;
+                    await using (var fs = OpenWrite(savePath, append: true))
+                    {
+                        written = await CopyToAsync(response, fs, ct);
+                    }
+
+                    if (expected > 0 && baseOffset + written != expected)
+                    {
+                        _log.Warn("DL", $"`{Path.GetFileName(savePath)}` resume incomplete " +
+                                        $"({baseOffset}+{written}/{expected}); keeping .down");
+                        return DownloadResult.Failed;
+                    }
+
+                    // 续传完成：同样删除 .down。
                     TryDelete(downPath);
-                    return written;
+                    return new DownloadResult(true, written);
                 }
 
                 throw new HttpRequestException($"HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return 0;
+                // 被取消：保留 .down 与半成品，下次启动继续续传。
+                return DownloadResult.Failed;
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException)
             {
                 _log.Warn("DL", $"`{Path.GetFileName(savePath)}` error: {ex.Message}; retrying");
-                await Task.Delay(3000, ct);
+                try { await Task.Delay(3000, ct); }
+                catch (OperationCanceledException) { return DownloadResult.Failed; }
             }
         }
 
-        return 0;
+        return DownloadResult.Failed;
     }
 
     private static FileStream OpenWrite(string path, bool append)
@@ -186,6 +271,10 @@ public sealed class DownloadService
             _stats.NotifyProgress();
         }
 
+        // 必须刷到磁盘：否则随后写的完成标记会记录一个尚未真正落盘的长度，
+        // 进程若在此刻退出，下次启动会看到「长度对得上但内容残缺」。
+        await fs.FlushAsync(ct);
+
         if (written > 0) _stats.RecordCompletedFile();
         return written;
     }
@@ -196,17 +285,32 @@ public sealed class DownloadService
     }
 
     /// <summary>
-    /// .down 元数据（JSON）：
-    /// { lastModified, etag, totalLength, offset }
-    /// 同时兼容 FPBD 旧的两行纯文本格式（ETag, Length）。
+    /// .down 元数据（JSON）：{ lastModified, etag, hasContentLength, totalLength }
+    /// 只在下载过程中存在；下载完成后删除。
     /// </summary>
     private sealed class ResumeMetadata
     {
         public string? LastModified { get; set; }
         public string? ETag { get; set; }
+
+        /// <summary>
+        /// 本次请求是否拿到了 Content-Length。
+        ///
+        /// 没有 Content-Length 时无法信任续传位置，下次启动会彻底重下。
+        /// 这是显式记录的状态，不再靠 totalLength 是否为 0 推断。
+        /// </summary>
+        public bool HasContentLength { get; set; }
+
         public long TotalLength { get; set; }
+
+        /// <summary>本地已有字节数（读取时的实际文件长度）。</summary>
         public long Offset { get; set; }
 
+        /// <summary>
+        /// 读取续传元数据。
+        ///
+        /// .down 为空或不是合法 JSON 时视为损坏：清掉残留并从头下载。
+        /// </summary>
         public static ResumeMetadata Load(string downPath, string savePath)
         {
             var meta = new ResumeMetadata();
@@ -217,43 +321,48 @@ public sealed class DownloadService
             try
             {
                 var text = File.ReadAllText(downPath).Trim();
-                if (text.StartsWith('{'))
-                {
-                    meta = JsonSerializer.Deserialize<ResumeMetadata>(text, JsonFile.Options) ?? new ResumeMetadata();
-                }
-                else
-                {
-                    // 旧格式：第 1 行 ETag，第 2 行总长
-                    var lines = text.Split('\n', StringSplitOptions.TrimEntries);
-                    if (lines.Length >= 1 && !string.IsNullOrEmpty(lines[0])) meta.ETag = lines[0].Trim('"');
-                    if (lines.Length >= 2 && long.TryParse(lines[1], out var len)) meta.TotalLength = len;
-                }
+
+                if (text.Length == 0) return Corrupt(downPath, savePath);
+                if (!text.StartsWith('{')) return Corrupt(downPath, savePath);
+
+                meta = JsonSerializer.Deserialize<ResumeMetadata>(text, JsonFile.Options)
+                       ?? Corrupt(downPath, savePath);
 
                 meta.Offset = new FileInfo(savePath).Length;
 
-                // 本地已完整但残留 .down：视为已完成
-                if (meta.TotalLength > 0 && meta.Offset >= meta.TotalLength)
-                {
-                    meta.Offset = 0;
-                    TryDelete(downPath);
-                    return new ResumeMetadata();
-                }
+                // 总长已知且本地已超长：文件损坏，重下。
+                if (meta.HasContentLength && meta.TotalLength > 0 && meta.Offset > meta.TotalLength)
+                    return Corrupt(downPath, savePath);
             }
             catch
             {
-                meta = new ResumeMetadata();
+                return Corrupt(downPath, savePath);
             }
 
             return meta;
         }
 
+        /// <summary>丢弃损坏的 .down，下次按完整下载处理。</summary>
+        private static ResumeMetadata Corrupt(string downPath, string savePath)
+        {
+            TryDelete(downPath);
+            TryDelete(savePath);
+            return new ResumeMetadata();
+        }
+
         public static ResumeMetadata FromResponse(HttpResponseMessage response)
         {
+            var length = response.Content.Headers.ContentLength;
+            var rangeTotal = response.Content.Headers.ContentRange?.Length;
+
+            var total = length ?? rangeTotal ?? 0;
+
             return new ResumeMetadata
             {
                 LastModified = response.Content.Headers.LastModified?.ToString("R"),
                 ETag = response.Headers.ETag?.Tag,
-                TotalLength = response.Content.Headers.ContentLength ?? 0,
+                HasContentLength = total > 0,
+                TotalLength = total,
                 Offset = 0,
             };
         }

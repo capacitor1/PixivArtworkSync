@@ -20,7 +20,7 @@
 </head>
 <body>
 <div class="pixiv-shell">
-  <div id="loading" class="empty">正在加载作品…</div>
+  <div id="loading" class="empty">加载中…</div>
   <div id="content" style="display:none">
     <div class="detail-grid">
       <div>
@@ -35,10 +35,15 @@
             <button class="btn sm" id="font-minus">A−</button>
             <button class="btn sm" id="font-plus">A＋</button>
             <span class="small muted" id="char-count"></span>
+            <div class="seg" id="novel-mode" style="display:none">
+              <button data-mode="latest" class="on">最新</button>
+              <button data-mode="diff">DIFF</button>
+            </div>
             <div class="spacer" style="flex:1"></div>
             <button class="btn sm" id="novel-fullscreen">沉浸阅读</button>
           </div>
           <div class="novel-text" id="novel-text"></div>
+          <div class="novel-diff" id="novel-diff" style="display:none"></div>
         </div>
       </div>
       <aside>
@@ -46,17 +51,22 @@
           <h1 class="title-lg" id="title">—</h1>
           <div class="author-line" id="author"></div>
           <div class="tagline" id="tags"></div>
+          <div id="facts" style="display:none"></div>
           <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
           <div class="small muted" id="meta"></div>
           <div class="small muted" style="margin-top:8px" id="changed"></div>
 
           <div class="detail-actions">
-            <button class="btn primary" id="download-zip" style="width:100%">下载作品（ZIP）</button>
+            <button class="btn primary" id="download-zip" style="width:100%">下载 ZIP</button>
           </div>
 
           <div style="margin-top:14px">
-            <div class="small muted">原始 JSON（未经修改）</div>
-            <div class="jsonbox" id="jsonbox" style="margin-top:6px">加载中…</div>
+            <div class="json-head">
+              <span class="small muted">原始 JSON</span>
+              <div class="spacer"></div>
+              <button class="btn sm" id="json-theme" title="切换背景">暗色</button>
+            </div>
+            <div class="jsonbox json-hl" id="jsonbox" style="margin-top:6px"></div>
           </div>
         </div>
       </aside>
@@ -66,7 +76,8 @@
 
 <script type="module">
 import { api, fmt, el, renderTopbar } from './assets/app.js';
-import { readZip, mimeOf } from './assets/zip.js';
+import { mountUgoira } from './assets/ugoira.js';
+import { renderJson } from './assets/json-view.js';
 
 renderTopbar('artworks');
 
@@ -87,7 +98,7 @@ async function load() {
   try {
     data = await api.get(`api/artwork?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(workId)}`);
   } catch (e) {
-    $('loading').textContent = e.status === 404 ? '找不到这个作品' : '加载失败';
+    $('loading').textContent = e.status === 404 ? '作品不存在' : '加载失败';
     return;
   }
 
@@ -95,24 +106,43 @@ async function load() {
   $('content').style.display = '';
 
   document.title = `${data.title || workId} · PixivArtworkSync`;
-  $('title').textContent = data.title || `未命名 ${workId}`;
+
+  // 标题用真正的 <a>：这样才能用浏览器自带的「在新标签页打开」「复制链接地址」。
+  // 小说走 novel/show.php，其余作品统一 /artworks/{id}（Pixiv 原站地址）。
+  const titleHref = data.kind === 'novel'
+    ? `https://www.pixiv.net/novel/show.php?id=${encodeURIComponent(workId)}`
+    : `https://www.pixiv.net/artworks/${encodeURIComponent(workId)}`;
+
+  const titleBox = $('title');
+  titleBox.textContent = '';
+  titleBox.append(el('a', {
+    class: 'title-link',
+    href: titleHref,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    title: '在原站打开该作品',
+  }, data.title || `未命名 ${workId}`));
+
   $('author').innerHTML = '';
   $('author').append('by ');
   $('author').append(el('b', {}, data.authorName || ('作者 ' + data.authorId)));
+  if (data.authorAccount) $('author').append(el('span', { class: 'muted' }, ` @${data.authorAccount}`));
   $('author').append(` · #${workId}`);
 
   const tagsBox = $('tags');
   tagsBox.textContent = '';
   (data.tags || []).forEach(t => tagsBox.append(el('span', {}, '#' + t)));
 
+  renderWorkFacts();
+
   const kindText = { illust: '插画', manga: '漫画', ugoira: '动图', novel: '小说' }[data.kind] || data.kind;
   const pageText = data.kind === 'novel'
-    ? `约 ${fmt.num(data.novel?.characters || 0)} 字`
+    ? `${fmt.num(data.novel?.characters || 0)} 字`
     : data.kind === 'ugoira'
       ? `${data.ugoira?.frames?.length || 0} 帧`
       : `${data.pageCount || 1} 页`;
-  $('meta').textContent = `${kindText} · ${pageText} · 下载于 ${fmt.dateTime(data.downloadedAtMs)}`;
-  $('changed').textContent = data.changed ? '本次同步检测到内容更新（旧版本已归档）' : '';
+  $('meta').textContent = `${kindText} · ${pageText} · ${fmt.dateTime(data.downloadedAtMs)}`;
+  $('changed').textContent = data.changed ? '内容已更新' : '';
 
   if (data.kind === 'novel') {
     renderNovel();
@@ -153,24 +183,80 @@ function gateBlock(gate, onReveal) {
       onReveal();
     },
   },
-    el('span', {}, gate.r18g ? 'R-18G 内容' : '限制级内容'),
-    el('small', {}, gate.r18g ? '点击并确认后显示' : '点击显示'));
+    el('span', {}, gate.r18g ? 'R-18G' : 'R-18'),
+    el('small', {}, '点击显示'));
 }
 
 function confirmR18G(onConfirm) {
   const dlg = el('dialog', { class: 'modal-r18g' },
     el('div', { class: 'dlg-body' },
-      el('h3', {}, '确认显示 R-18G 内容？'),
-      el('p', { class: 'small muted', style: 'margin:8px 0 0' }, '该作品包含重度限制级内容，仅在你确认后显示。')),
+      el('h3', {}, '显示 R-18G 内容？'),
+      el('p', { class: 'small muted', style: 'margin:8px 0 0' }, '该作品包含重度限制级内容。')),
     el('div', { class: 'dlg-foot' },
       el('button', { class: 'btn', onclick: () => dlg.close() }, '取消'),
-      el('button', { class: 'btn danger', onclick: () => { dlg.close(); onConfirm(); } }, '我已知晓，显示')));
+      el('button', { class: 'btn danger', onclick: () => { dlg.close(); onConfirm(); } }, '确认显示')));
   document.body.append(dlg);
   dlg.addEventListener('close', () => dlg.remove());
   dlg.showModal();
 }
 
 /* ---------------------------------------------------------------- illust */
+
+/** 左右翻页（循环）。由按钮、键盘与外层统一调用。 */
+function stepPage(delta) {
+  const pages = data?.pages || [];
+  if (pages.length <= 1) return;
+  page = (page + delta + pages.length) % pages.length;
+  renderIllust();
+}
+
+/** 预取相邻两页，翻页时不再看到空白。 */
+function preloadNeighbors() {
+  const pages = data?.pages || [];
+  if (pages.length <= 1) return;
+  for (const d of [1, -1]) {
+    const url = pages[(page + d + pages.length) % pages.length]?.url;
+    if (url) { const img = new Image(); img.src = url; }
+  }
+}
+
+/**
+ * 翻页按钮。
+ *
+ * 箭头用内联 SVG 而不是 ‹ / › 字符：这两个字形在多数中文字体里的基线偏下，
+ * 用 line-height 也压不准；SVG 折线由按钮的 flex 居中，几何上必然对齐。
+ */
+function navButton(dir, label, hint, delta) {
+  const btn = el('button', {
+    class: `nav-btn ${dir}`,
+    type: 'button',
+    'aria-label': label,
+    title: hint,
+    onclick: () => stepPage(delta),
+  });
+
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '24');
+  svg.setAttribute('height', '24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.classList.add('nav-icon');
+
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  // 坐标关于 viewBox 中心 (12,12) 对称：折线本身与 2px 描边都居中，
+  // 避免箭头整体偏向一侧。
+  path.setAttribute('d', dir === 'prev' ? 'M15.5 5 L8.5 12 L15.5 19' : 'M8.5 5 L15.5 12 L8.5 19');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '2');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+
+  svg.append(path);
+  btn.append(svg);
+  return btn;
+}
 
 function renderIllust() {
   const viewer = $('viewer');
@@ -181,7 +267,7 @@ function renderIllust() {
   dots.textContent = '';
 
   if (!pages.length) {
-    viewer.append(el('div', { class: 'empty' }, '没有可显示的页面'));
+    viewer.append(el('div', { class: 'empty' }, '无图片'));
     return;
   }
 
@@ -201,22 +287,55 @@ function renderIllust() {
   img.addEventListener('click', () => openLightbox(page));
   viewer.append(img);
 
-  viewer.append(el('div', { class: 'zoom-hint' }, '点击图片可放大 · 滚轮缩放 · 拖动平移'));
-
   if (pages.length > 1) {
-    viewer.append(el('button', { class: 'nav-btn prev', onclick: () => { page = (page - 1 + pages.length) % pages.length; renderIllust(); } }, '‹'));
-    viewer.append(el('button', { class: 'nav-btn next', onclick: () => { page = (page + 1) % pages.length; renderIllust(); } }, '›'));
+    // 左右翻页按钮：更大的点击区域 + 常驻可见 + 键盘可达。
+    // 箭头用内联 SVG 折线而非 ‹ › 字符：字体里的这两个字形基线偏下，
+    // 几何图形可以精确居中。
+    viewer.append(navButton('prev', '上一页', '上一页（← / A）', -1));
+    viewer.append(navButton('next', '下一页', '下一页（→ / D）', 1));
+
     viewer.append(el('div', { class: 'counter' }, `${page + 1} / ${pages.length}`));
+    dots.style.display = '';
+  } else {
+    dots.style.display = 'none';
   }
 
-  dots.style.display = '';
   pages.forEach((_, i) => {
     dots.append(el('div', {
       class: 'page-dot' + (i === page ? ' on' : ''),
-      onclick: () => { page = i; renderIllust(); },
+      title: `第 ${i + 1} 页`,
+      onclick: () => { page = i; renderIllust(); preloadNeighbors(); },
     }));
   });
+
+  preloadNeighbors();
 }
+
+/**
+ * 页面级键盘翻页：← → 切换分页，A / D 作为备用。
+ * 灯箱打开时由灯箱自己处理（它会 preventDefault 并接管）。
+ */
+function onPageKey(ev) {
+  if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  if (lb.root) return;
+  if (document.querySelector('dialog[open]')) return;
+
+  const tag = (ev.target?.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) return;
+
+  // 只有多页作品才响应；动图 / 小说 / 单页作品不拦截方向键。
+  if ((data?.pages?.length || 0) <= 1) return;
+  if (document.getElementById('novel-area')?.style.display !== 'none') return;
+
+  switch (ev.key) {
+    case 'ArrowLeft': case 'a': case 'A': stepPage(-1); break;
+    case 'ArrowRight': case 'd': case 'D': stepPage(1); break;
+    default: return;
+  }
+  ev.preventDefault();
+}
+
+document.addEventListener('keydown', onPageKey);
 
 /* ---------------------------------------------------------------- lightbox */
 
@@ -408,34 +527,23 @@ function onLightboxKey(ev) {
 /* ---------------------------------------------------------------- ugoira */
 
 /**
- * 动图播放器。
+ * 动图播放复用 assets/ugoira.js 的通用模块：
+ * 详情页用 fit: 'contain'（保持原始比例），
+ * 作品列表 / 瀑布流封面缩略图用 fit: 'cover'（裁剪填满容器）。
  *
- * 后端只保存原始 zip 与 metadata，前端负责：
- *   1. 下载 zip；
- *   2. 用 assets/zip.js 解压出各帧；
- *   3. 按 metadata.frames 的顺序与 delay 逐帧绘制。
- *
- * 帧用 <img> 预加载成 blob URL，播放时只切换 src，避免重复解码。
+ * 早期版本直接把 zip 当作 <img src>，因此动图预览始终无法显示；
+ * 现在所有动图都经过同一个播放器解压帧序列。
  */
-const ugoiraState = {
-  running: false,
-  timer: null,
-  frameIndex: 0,
-  images: [],
-  frames: [],
-  canvas: null,
-};
+let ugoiraPlayer = null;
 
-function stopUgoira() {
-  ugoiraState.running = false;
-  if (ugoiraState.timer) {
-    clearTimeout(ugoiraState.timer);
-    ugoiraState.timer = null;
-  }
+function disposeUgoira() {
+  ugoiraPlayer?.destroy();
+  ugoiraPlayer = null;
 }
 
-async function renderUgoira() {
+function renderUgoira() {
   const viewer = $('viewer');
+  disposeUgoira();
   viewer.textContent = '';
 
   const gate = needsGate();
@@ -448,91 +556,78 @@ async function renderUgoira() {
   viewer.style.minHeight = '';
 
   const info = data.ugoira;
-  if (!info || !info.frames?.length) {
-    viewer.append(el('div', { class: 'empty' }, '缺少动图帧信息（ugoira metadata 不可用）'));
+  if (!info?.zipUrl) {
+    viewer.append(el('div', { class: 'empty' }, '动图数据缺失'));
     return;
   }
 
-  viewer.append(el('div', { class: 'empty', style: 'padding:40px' }, '正在解压动图…'));
+  const host = el('div', { class: 'ugoira-stage' });
+  viewer.append(host);
 
-  let files;
-  try {
-    const res = await fetch(info.zipUrl);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    files = await readZip(await res.arrayBuffer());
-  } catch (err) {
-    viewer.textContent = '';
-    viewer.append(el('div', { class: 'empty' }, `动图加载失败：${err.message}`));
-    return;
-  }
-
-  // 预加载每一帧为 blob URL
-  const images = [];
-  for (const frame of info.frames) {
-    const bytes = files.get(frame.file);
-    if (!bytes) continue;
-    const blob = new Blob([bytes], { type: mimeOf(frame.file) });
-    images.push({ url: URL.createObjectURL(blob), delay: Math.max(20, frame.delay) });
-  }
-
-  if (!images.length) {
-    viewer.textContent = '';
-    viewer.append(el('div', { class: 'empty' }, 'zip 中未找到可用的帧'));
-    return;
-  }
-
-  viewer.textContent = '';
-  const canvas = el('canvas', { class: 'ugoira-canvas' });
-  viewer.append(canvas);
-  viewer.append(el('div', { class: 'zoom-hint' }, 'Pixiv 动图 · 原始 zip 帧序列'));
-
-  ugoiraState.images = images;
-  ugoiraState.frames = info.frames;
-  ugoiraState.canvas = canvas;
-
-  const first = new Image();
-  first.onload = () => {
-    canvas.width = first.naturalWidth || info.width || 720;
-    canvas.height = first.naturalHeight || info.height || 720;
-    drawFrame(0);
-    startPlayback();
-  };
-  first.src = images[0].url;
+  ugoiraPlayer = mountUgoira(host, {
+    zipUrl: info.zipUrl,
+    frames: info.frames,
+    width: info.width,
+    height: info.height,
+    fit: 'contain',
+  });
 }
 
-function drawFrame(index) {
-  const imgState = ugoiraState.images[index];
-  if (!imgState) return;
+/* ---------------------------------------------------------------- work facts */
 
-  const canvas = ugoiraState.canvas;
-  if (!canvas) return;
+/**
+ * 详细作品信息：简介、发布时间、计数、系列、AI 标记。
+ * 只在有值时渲染对应行，避免出现一堆「—」。
+ */
+function renderWorkFacts() {
+  const box = $('facts');
+  box.textContent = '';
 
-  const img = new Image();
-  img.onload = () => {
-    if (!canvas.isConnected) return;
-    const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  };
-  img.src = imgState.url;
-}
+  const facts = [];
 
-function startPlayback() {
-  stopUgoira();
-  ugoiraState.running = true;
-  ugoiraState.frameIndex = 0;
+  if (data.comment) {
+    // 作品简介是 HTML 片段（Pixiv 允许作者使用排版标签），按 HTML 插入。
+    facts.push(el('div', { class: 'fact-comment', html: data.comment }));
+  }
 
-  const tick = () => {
-    if (!ugoiraState.running) return;
-    if (!ugoiraState.canvas?.isConnected) { stopUgoira(); return; }
+  const rows = [];
 
-    drawFrame(ugoiraState.frameIndex);
-    const delay = ugoiraState.images[ugoiraState.frameIndex]?.delay || 100;
-    ugoiraState.frameIndex = (ugoiraState.frameIndex + 1) % ugoiraState.images.length;
-    ugoiraState.timer = setTimeout(tick, delay);
-  };
+  if (data.publishedAtMs) {
+    rows.push(['发布', fmt.dateTime(data.publishedAtMs)]);
+  }
+  if (data.uploadedAtMs && data.uploadedAtMs !== data.publishedAtMs) {
+    rows.push(['最后上传', fmt.dateTime(data.uploadedAtMs)]);
+  }
+  if (data.seriesTitle) {
+    rows.push(['系列', data.seriesTitle]);
+  }
+  if (data.bookmarkCount) rows.push(['收藏', fmt.num(data.bookmarkCount)]);
+  if (data.likeCount) rows.push(['点赞', fmt.num(data.likeCount)]);
+  if (data.viewCount) rows.push(['浏览', fmt.num(data.viewCount)]);
+  if (data.commentCount) rows.push(['评论', fmt.num(data.commentCount)]);
 
-  tick();
+  // aiType：0 是 Pixiv 给历史作品回填的「未标注」，既不是 AI 也不是已确认非 AI，
+  // 所以只在明确标注（1 / 2）时才显示这一行。
+  if (data.isAi) rows.push(['AI', '是']);
+  else if (data.aiType === 1) rows.push(['AI', '否']);
+
+  if (rows.length) {
+    const list = el('div', { class: 'fact-list' });
+    for (const [k, v] of rows) {
+      list.append(el('div', { class: 'fact-row' },
+        el('span', { class: 'fact-k' }, k),
+        el('span', { class: 'fact-v' }, String(v))));
+    }
+    facts.push(list);
+  }
+
+  if (!facts.length) {
+    box.style.display = 'none';
+    return;
+  }
+
+  box.style.display = '';
+  facts.forEach(f => box.append(f));
 }
 
 /* ---------------------------------------------------------------- novel */
@@ -563,12 +658,117 @@ function renderNovel() {
 
   $('novel-area').style.display = '';
   const info = data.novel;
-  $('novel-text').textContent = info?.text || '（正文缺失）';
+  $('novel-text').textContent = info?.text || '正文缺失';
   $('novel-text').style.fontSize = fontSize + 'px';
-  $('char-count').textContent = info ? `约 ${fmt.num(info.characters)} 字` : '';
+  $('char-count').textContent = info ? `${fmt.num(info.characters)} 字` : '';
 
-  if (info?.description) {
-    $('meta').textContent += '';
+  // 有 DIFF 才有「最新 / DIFF」切换；没有更新过的作品只显示完整正文。
+  setupNovelMode(info?.diffUrl);
+}
+
+/* ---------------------------------------------------------------- novel diff */
+
+/** 当前小说的 DIFF 数据（hunks）缓存，避免来回切换时重复请求。 */
+let novelDiffData = null;
+let novelDiffLoading = false;
+
+function setupNovelMode(diffUrl) {
+  const box = $('novel-mode');
+  novelDiffData = null;
+  novelDiffLoading = false;
+
+  // 重置为「最新」
+  setNovelMode('latest');
+  [...box.children].forEach(b => b.classList.toggle('on', b.dataset.mode === 'latest'));
+
+  if (!diffUrl) {
+    box.style.display = 'none';
+    return;
+  }
+
+  box.style.display = '';
+  box.dataset.diffUrl = diffUrl;
+}
+
+function setNovelMode(mode) {
+  $('novel-text').style.display = mode === 'diff' ? 'none' : '';
+  $('novel-diff').style.display = mode === 'diff' ? '' : 'none';
+  $('novel-mode').dataset.mode = mode;
+}
+
+$('novel-mode').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button[data-mode]');
+  if (!btn) return;
+
+  const mode = btn.dataset.mode;
+  [...$('novel-mode').children].forEach(b => b.classList.toggle('on', b === btn));
+  setNovelMode(mode);
+
+  if (mode !== 'diff') return;
+  await loadNovelDiff();
+});
+
+/** 拉取并渲染 DIFF。数据很小（只含变更附近的行），直接内联渲染。 */
+async function loadNovelDiff() {
+  const box = $('novel-diff');
+  const diffUrl = $('novel-mode').dataset.diffUrl;
+  if (!diffUrl) return;
+
+  if (novelDiffData) { renderNovelDiff(box, novelDiffData); return; }
+  if (novelDiffLoading) return;
+
+  novelDiffLoading = true;
+  box.textContent = '加载中…';
+
+  try {
+    const res = await fetch(diffUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    novelDiffData = await res.json();
+    renderNovelDiff(box, novelDiffData);
+  } catch (err) {
+    box.textContent = `DIFF 读取失败：${err.message}`;
+  } finally {
+    novelDiffLoading = false;
+  }
+}
+
+/** 把 hunks 渲染成 GitHub 风格的红绿行。 */
+function renderNovelDiff(box, diff) {
+  box.textContent = '';
+
+  const hunks = diff?.hunks || [];
+  if (!hunks.length) {
+    box.append(el('div', { class: 'diff-empty' }, '没有差异'));
+    return;
+  }
+
+  const summary = el('div', { class: 'diff-summary' },
+    el('span', { class: 'diff-add' }, `+${fmt.num(diff.addedLines || 0)}`),
+    el('span', { class: 'diff-del' }, `−${fmt.num(diff.removedLines || 0)}`),
+    el('span', { class: 'muted' }, `${hunks.length} 处`));
+  box.append(summary);
+
+  for (const hunk of hunks) {
+    box.append(el('div', { class: 'diff-hunk-head' },
+      `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`));
+
+    // 行号两侧同步推进，方便对照。
+    let oldNo = hunk.oldStart;
+    let newNo = hunk.newStart;
+
+    for (const line of hunk.lines || []) {
+      const type = line.t || ' ';
+      const cls = type === '+' ? 'add' : type === '-' ? 'del' : 'ctx';
+
+      const oldCell = type === '+' ? '' : String(oldNo++);
+      const newCell = type === '-' ? '' : String(newNo++);
+
+      box.append(el('div', { class: 'diff-line ' + cls },
+        el('span', { class: 'diff-no' }, oldCell),
+        el('span', { class: 'diff-no' }, newCell),
+        el('span', { class: 'diff-sign' }, type === ' ' ? '' : type),
+        el('span', { class: 'diff-text' }, line.x ?? '')));
+    }
   }
 }
 
@@ -593,16 +793,76 @@ $('novel-fullscreen').addEventListener('click', () => {
 
 /* ---------------------------------------------------------------- json */
 
+/**
+ * 原始 JSON：完整展示，不做任何截断（旧版有 30000 字上限）。
+ * 渲染交给 assets/json-view.js，按类型做柔和语法高亮。
+ */
 async function loadJson() {
-  if (!data.jsonUrl) { $('jsonbox').textContent = '（无 JSON）'; return; }
+  const box = $('jsonbox');
+
+  if (!data.jsonUrl) { box.textContent = '无'; return; }
+
   try {
     const res = await fetch(data.jsonUrl);
-    const node = await res.json();
-    $('jsonbox').textContent = JSON.stringify(node, null, 2).slice(0, 30000);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    // 先取文本：超大文件也能完整显示，解析失败时退回原文。
+    const text = await res.text();
+
+    let node;
+    try {
+      node = JSON.parse(text);
+    } catch {
+      box.className = 'jsonbox json-hl';
+      box.textContent = text;
+      return;
+    }
+
+    renderJson(box, node);
   } catch {
-    $('jsonbox').textContent = '（无法读取）';
+    box.textContent = '读取失败';
   }
 }
+
+/* ---------------------------------------------------------------- json theme */
+
+/**
+ * JSON 预览的亮 / 暗背景切换。
+ *
+ * 与页面整体的深浅模式解耦：暗色页面里也可以看亮色 JSON，反之亦然。
+ * 首次进入跟随系统的 prefers-color-scheme（与改动前的视觉一致），
+ * 用户手动切换后写入 localStorage，下次打开沿用。
+ */
+const JSON_THEME_KEY = 'pas.jsonTheme';
+const jsonBox = $('jsonbox');
+const jsonThemeBtn = $('json-theme');
+
+function systemJsonTheme() {
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function applyJsonTheme(theme) {
+  jsonBox.dataset.jsonTheme = theme;
+  // 按钮显示“将要切换到的目标”，比显示当前状态更直观。
+  jsonThemeBtn.textContent = theme === 'dark' ? '亮色' : '暗色';
+  jsonThemeBtn.title = theme === 'dark' ? '切换为亮色背景' : '切换为暗色背景';
+}
+
+let jsonTheme = localStorage.getItem(JSON_THEME_KEY) || systemJsonTheme();
+applyJsonTheme(jsonTheme);
+
+jsonThemeBtn.addEventListener('click', () => {
+  jsonTheme = jsonBox.dataset.jsonTheme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem(JSON_THEME_KEY, jsonTheme);
+  applyJsonTheme(jsonTheme);
+});
+
+// 未手动选择过时，跟随系统主题的实时变化。
+window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener('change', ev => {
+  if (localStorage.getItem(JSON_THEME_KEY)) return;
+  jsonTheme = ev.matches ? 'dark' : 'light';
+  applyJsonTheme(jsonTheme);
+});
 
 /* ---------------------------------------------------------------- download */
 

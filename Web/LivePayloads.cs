@@ -39,9 +39,28 @@ public static class LivePayloads
             snap.RecentBytesPerSec, snap.RecentFilesPerSec, snap.RecentWorksPerSec,
             snap.TotalIllusts, snap.TotalNovels, snap.StartedAtMs, snap.UpdatedAtMs,
             snap.SpeedSeries,
-            new ScheduleDto(pageLanes, lanes.Count, pageNo, size, totalPages));
+            new ScheduleDto(pageLanes, lanes.Count, pageNo, size, totalPages),
+            snap.UptimeMs);
 
         return status;
+    }
+
+    /// <summary>
+    /// 构建轻量状态：不触碰计划泳道（最贵的部分），只读 StatsService 快照。
+    ///
+    /// 速度曲线直接发送完整数组（固定 240 点 × 2Hz），不做降采样 ——
+    /// 抽取会让绘图本身变粗糙，而这点体积对 2Hz 推送完全不构成压力。
+    /// </summary>
+    public static FastStatusDto BuildFastStatus(IServiceProvider sp)
+    {
+        var snap = sp.GetRequiredService<StatsService>().Snapshot();
+        return new FastStatusDto(
+            snap.Activity, snap.StatusText, snap.CurrentAuthor, snap.CurrentLane,
+            snap.TotalAuthors, snap.DoneAuthors, snap.RunBytes, snap.RunFiles, snap.RunWorks, snap.RunApiCalls,
+            snap.RecentBytesPerSec, snap.RecentFilesPerSec, snap.RecentWorksPerSec,
+            snap.TotalIllusts, snap.TotalNovels, snap.StartedAtMs, snap.UpdatedAtMs,
+            snap.SpeedSeries,
+            snap.UptimeMs);
     }
 
     /// <summary>计划泳道构建较贵，多个连接/分页请求共享 1 秒缓存。</summary>
