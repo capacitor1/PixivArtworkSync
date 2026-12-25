@@ -24,6 +24,27 @@ public sealed class AppData
     private readonly Dictionary<string, DailyUpdateItem> _workIndex = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _dirtyDays = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// 自上次落盘以来是否产生了需要持久化的新工作。
+    ///
+    /// 只有真正完成了下载/同步/管理操作才会置位，由调度器定期检查并落盘。
+    /// 空闲时这个标记一直是 false，因此不会反复重写三个 json 文件。
+    /// </summary>
+    private bool _databaseDirty;
+    private bool _stateDirty;
+
+    /// <summary>自上次落盘以来是否有新的实际工作。</summary>
+    public bool HasPendingWork
+    {
+        get { lock (_gate) return _databaseDirty || _stateDirty || _dirtyDays.Count > 0; }
+    }
+
+    /// <summary>标记数据库已发生需要持久化的变更（由同步流程调用）。</summary>
+    public void MarkDatabaseDirty()
+    {
+        lock (_gate) _databaseDirty = true;
+    }
+
     /// <summary>保护 SyncDatabase / Authors / SyncState 的可变对象。</summary>
     public object DatabaseLock { get; } = new();
 
@@ -289,7 +310,7 @@ public sealed class AppData
             _state.LastRunId = runId;
             _state.LastCleanShutdown = false;
             _state.LastHeartbeatAtMs = Scheduler.Now;
-            PersistStateLocked();
+            _stateDirty = true;
         }
     }
 
@@ -300,16 +321,23 @@ public sealed class AppData
             if (_state.Current is null) return;
             mutate(_state.Current);
             _state.LastHeartbeatAtMs = Scheduler.Now;
-            PersistStateLocked();
+            // 只改内存。进度类信息不参与崩溃恢复，由调用方在真正完成工作时统一落盘。
         }
     }
 
+    /// <summary>
+    /// 心跳。只更新内存中的时间戳，不落盘。
+    ///
+    /// 崩溃恢复只依赖 <see cref="SyncState.Interrupted"/> 列表与
+    /// <see cref="SyncState.LastCleanShutdown"/>，心跳时间不参与任何决策，
+    /// 因此没有必要为它反复重写 SyncState.json —— 空闲时每 30 秒写一次盘
+    /// 只会增加掉电时数据损坏的概率。
+    /// </summary>
     public void Heartbeat()
     {
         lock (_gate)
         {
             _state.LastHeartbeatAtMs = Scheduler.Now;
-            PersistStateLocked();
         }
     }
 
@@ -320,7 +348,7 @@ public sealed class AppData
             _state.Current = null;
             _state.LastCleanShutdown = clean;
             _state.LastHeartbeatAtMs = Scheduler.Now;
-            PersistStateLocked();
+            _stateDirty = true;
         }
     }
 
@@ -331,7 +359,7 @@ public sealed class AppData
             if (_state.DownloadedIllustsCount == illusts && _state.DownloadedNovelsCount == novels) return;
             _state.DownloadedIllustsCount = illusts;
             _state.DownloadedNovelsCount = novels;
-            PersistStateLocked();
+            _stateDirty = true;
         }
     }
 
@@ -341,7 +369,10 @@ public sealed class AppData
         {
             if (_state.ManualQueue.Any(t => t.UserId == userId && t.Lane == lane)) return;
             _state.ManualQueue.Add(new ManualTask { UserId = userId, Lane = lane, RequestedAtMs = Scheduler.Now });
+
+            // 手动任务必须立即落盘：用户可能随即关闭程序，重启后要能恢复这次请求。
             PersistStateLocked();
+            _stateDirty = false;
         }
     }
 
@@ -350,7 +381,10 @@ public sealed class AppData
         lock (_gate)
         {
             if (_state.ManualQueue.RemoveAll(t => handled.Contains((t.UserId, t.Lane))) > 0)
+            {
                 PersistStateLocked();
+                _stateDirty = false;
+            }
         }
     }
 
@@ -365,7 +399,10 @@ public sealed class AppData
         {
             if (_state.Interrupted.Count == 0) return;
             _state.Interrupted.Clear();
+
+            // 中断列表参与重启恢复，变更后立即落盘。
             PersistStateLocked();
+            _stateDirty = false;
         }
     }
 
@@ -379,7 +416,10 @@ public sealed class AppData
                 Lane = p.Lane,
                 DueAtMs = Scheduler.Now,
             })];
+
+            // 中断列表参与重启恢复，变更后立即落盘。
             PersistStateLocked();
+            _stateDirty = false;
         }
     }
 
@@ -449,6 +489,8 @@ public sealed class AppData
         {
             PersistDatabaseLocked();
         }
+
+        lock (_gate) _databaseDirty = false;
     }
 
     public void PersistAll()
@@ -457,12 +499,15 @@ public sealed class AppData
         {
             PersistAuthorsLocked();
             PersistStateLocked();
+            _stateDirty = false;
         }
         lock (DatabaseLock)
         {
             PersistDatabaseLocked();
         }
         FlushDaily();
+
+        lock (_gate) _databaseDirty = false;
     }
 
     // ---------------------------------------------------------------- daily updates
@@ -490,6 +535,9 @@ public sealed class AppData
             _workIndex[$"{item.Kind}:{item.WorkId}"] = item;
             _daySummaries[key] = Summarize(key, file);
             _dirtyDays.Add(key);
+
+            // 真正下到了新作品：标记为产生了待持久化的工作。
+            _databaseDirty = true;
         }
     }
 
@@ -549,6 +597,47 @@ public sealed class AppData
     public string DailyUpdatePath(string date) => Path.Combine(UpdatesDir, date + ".json");
 
     // ---------------------------------------------------------------- internals
+
+    /// <summary>
+    /// 三个核心 json 的备份文件路径（与源文件同目录，追加 .bak）。
+    /// </summary>
+    public IReadOnlyList<(string Source, string Backup)> BackupTargets =>
+    [
+        (AuthorsPath, AuthorsPath + BackupSuffix),
+        (StatePath, StatePath + BackupSuffix),
+        (DatabasePath, DatabasePath + BackupSuffix),
+    ];
+
+    /// <summary>备份文件后缀。</summary>
+    public const string BackupSuffix = ".bak";
+
+    /// <summary>
+    /// 把 Authors / SyncState / SyncDatabase 复制到旁边的 .bak 文件。
+    ///
+    /// 备份前先做一次完整落盘，确保 .bak 反映的是最新内容。
+    /// 源文件不存在时跳过（尚未产生过该文件）。
+    /// </summary>
+    public void BackupCoreFiles()
+    {
+        PersistAll();
+
+        foreach (var (source, backup) in BackupTargets)
+        {
+            try
+            {
+                if (!File.Exists(source)) continue;
+
+                // 先写临时文件再替换，避免备份过程本身产生半截 .bak。
+                var temp = backup + ".tmp";
+                File.Copy(source, temp, overwrite: true);
+                File.Move(temp, backup, overwrite: true);
+            }
+            catch
+            {
+                // 备份失败不应影响主流程。
+            }
+        }
+    }
 
     private void PersistAuthorsLocked()
     {

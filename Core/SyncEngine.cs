@@ -245,6 +245,9 @@ public sealed class SyncEngine
             _scheduler.AppendHistory(state, Scheduler.Now, Constants.LaneIllust);
         }
 
+        // 排期已变化，需要落盘（即使本次没有下到新作品）。
+        _data.MarkDatabaseDirty();
+
         PersistIndexes();
         return result;
     }
@@ -468,6 +471,9 @@ public sealed class SyncEngine
                 author.Priority);
             _scheduler.AppendHistory(state, Scheduler.Now, Constants.LaneNovel);
         }
+
+        // 排期已变化，需要落盘（即使本次没有更新到新小说）。
+        _data.MarkDatabaseDirty();
 
         PersistIndexes();
         return result;

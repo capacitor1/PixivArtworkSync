@@ -25,8 +25,11 @@ public sealed class Orchestrator
     private volatile bool _stopping;
     private CancellationTokenSource? _currentCts;
     private DateTime _lastHeartbeat = DateTime.MinValue;
-    private long _lastTrafficPersistMs;
+    private long _lastWorkPersistMs;
     private long _lastDailyFlushMs;
+
+    /// <summary>自启动起已完成的备份次数（0h 立即做一次，之后每 24h 一次）。</summary>
+    private long _lastBackupAtMs;
 
     public bool IsRunning => _running;
     public DateTime? LastCycleAt { get; private set; }
@@ -71,6 +74,10 @@ public sealed class Orchestrator
         var recovered = RecoverInterrupted();
         if (recovered > 0) _log.Info("ORCH", $"Recovered {recovered} interrupted task(s).");
         _engine.LoadDownloadedIndexes();
+
+        // 启动即做第一次备份（对应「第 0 小时」），之后每 24 小时一次。
+        // 备份是可选功能里唯一不依赖配置的固定行为，因此直接在启动时执行。
+        TryBackup(force: true);
 
         // 独立采样循环：保证曲线在空闲时也持续采样。
         // 250ms 一次，让实时速度与曲线在高频推送下有足够的时间分辨率。
@@ -280,7 +287,9 @@ public sealed class Orchestrator
                 }
                 finally
                 {
-                    _data.PersistAll();
+                    // 每完成一个作者就落盘一次太频繁。
+                    // 只标记为「有新工作」，由采样循环按 30 秒节流统一写盘。
+                    _data.MarkDatabaseDirty();
                 }
             }
 
@@ -360,24 +369,59 @@ public sealed class Orchestrator
                 return 0;
             });
 
-            // 流量桶每 30 秒落盘一次，避免同步进行中崩溃丢失曲线。
-            if (nowMs - _lastTrafficPersistMs > 30_000)
+            // 只有产生了新的实际工作才落盘。
+            //
+            // 空闲时此前会每 30 秒重写一次数据库，只是把流量桶的末尾数字改一改 ——
+            // 这类无谓写入会显著提高掉电时文件损坏的概率（写入已 flush 但尚未
+            // 抵达闪存颗粒），因此改为「有工作才写」，且最多每 30 秒一次。
+            if (_data.HasPendingWork && nowMs - _lastWorkPersistMs > 30_000)
             {
-                _lastTrafficPersistMs = nowMs;
-                _data.PersistDatabase();
+                _lastWorkPersistMs = nowMs;
+                _data.PersistAll();
             }
 
             // updates/{day}.json 去抖落盘：同步进行中也定期写，避免崩溃丢失。
-            // 采样循环已提到 500ms，这里限制为最多 1.5 秒写一次，避免磁盘压力。
             if (nowMs - _lastDailyFlushMs >= 1500)
             {
                 _lastDailyFlushMs = nowMs;
                 _data.FlushDaily();
             }
+
+            // 每 24 小时备份一次三个核心 json。
+            TryBackup(force: false);
         }
         catch (Exception ex)
         {
             _log.Warn("ORCH", $"Maintain failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 24 小时备份间隔（固定，不可配置）。
+    /// </summary>
+    private const long BackupIntervalMs = 24 * 60 * 60 * 1000;
+
+    /// <summary>
+    /// 执行一次核心文件备份。
+    ///
+    /// 首次调用（force = true）总是执行，作为「第 0 小时」的备份；
+    /// 之后每满 24 小时执行一次，直接覆盖旧 .bak。
+    /// </summary>
+    private void TryBackup(bool force)
+    {
+        var nowMs = Scheduler.Now;
+
+        if (!force && _lastBackupAtMs != 0 && nowMs - _lastBackupAtMs < BackupIntervalMs) return;
+
+        try
+        {
+            _data.BackupCoreFiles();
+            _lastBackupAtMs = nowMs;
+            _log.Info("ORCH", "Core files backed up (.bak).");
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("ORCH", $"Backup failed: {ex.Message}");
         }
     }
 

@@ -27,6 +27,7 @@ Settings.json            # 配置（首次启动自动生成）
 Authors.json             # 作者列表
 SyncDatabase.json        # 智能同步数据库（间隔、样本、活跃度、流量、小说哈希）
 SyncState.json           # 运行状态（中断恢复、手动队列）
+*.json.bak               # 上述三个文件的每日备份（启动时 + 每 24 小时）
 updates/                 # 按天记录的作品更新清单
     {yyyy-MM-dd}.json    # 当天更新了哪些作品
     noveldb/             # 小说私有 CAS 存储（内容寻址，见下文）
@@ -378,6 +379,31 @@ new JsonSerializerOptions { WriteIndented = true }   // 默认转义器、无驼
 
 它们不参与任何哈希比对，因此可以安全地改写格式；
 作品目录内的 JSON（`profile.json` 等）必须保持上面的缩进格式。
+
+### 落盘策略与备份
+
+`Authors.json`、`SyncDatabase.json`、`SyncState.json` 只在**产生了新的实际工作**之后才写入，
+且最多每 30 秒写一次：
+
+- 下到新作品、同步排期发生变化、管理员增删改作者 —— 会触发落盘
+- 心跳、运行进度更新 —— 只改内存，不写盘
+- 空闲时完全不写盘
+
+这样做的原因是：频繁重写会让文件在掉电时更容易处于「长度正确但内容为全 0」的不稳定状态。
+
+同时程序会在**启动时**以及**此后每 24 小时**把这三个文件复制为同目录的 `.bak`：
+
+```
+Authors.json      → Authors.json.bak
+SyncState.json    → SyncState.json.bak
+SyncDatabase.json → SyncDatabase.json.bak
+```
+
+- 间隔固定为 24 小时，不可配置，默认启用
+- 每次直接覆盖旧备份，只保留最近一份
+- 备份通过「临时文件 + 原子替换」写入，避免产生半截 `.bak`
+
+恢复方式：停止程序，把 `.bak` 复制回原文件名即可。
 
 ### 作品 ZIP 下载
 
